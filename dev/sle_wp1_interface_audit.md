@@ -10,7 +10,7 @@
 
 | Item (plan section) | Status | Evidence |
 |---|---|---|
-| User-supplied sparse blocks (5.9) | **Works** | Measured; `gp2Scale_covariance.py:135` |
+| User-supplied sparse blocks (5.9) | **Works** | Measured; `gp2Scale_covariance.py:136` |
 | Block solve, Q+1 right-hand sides (5.7) | **Direct: works. Iterative: works, but costs about Q+1 solves, and block CG needs a compressed U** | Measured; `gp_lin_alg.py:211`, `:1324`, `:1504` |
 | Log-determinant of A (5.7) | **Direct: exact. Iterative: noisy, and biased at the default settings** | Measured; `gp_lin_alg.py:224`, `:1403` |
 | tr(A⁻¹ ∂S) (5.7) | **Missing.** The gradient raises under gp2Scale | Measured; `gp_marginal_likelihood.py:278` |
