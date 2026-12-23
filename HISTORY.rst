@@ -5,6 +5,19 @@ History
 This changelog was restarted; for releases before the first entry below, see the
 git history and the release tags.
 
+Unreleased
+----------
+
+Bug fixes
+~~~~~~~~~
+
+* gp2Scale with a kernel that returns sparse matrices (e.g.
+  ``wendland_anisotropic_gp2Scale_cpu_sparse``): ``posterior_mean(x, hyperparameters=...)``
+  raised an ``AssertionError``, and ``posterior_covariance(x, variance_only=True)`` a
+  ``ValueError``. The full covariance ``S`` is now an ``np.ndarray`` rather than an
+  ``np.matrix`` (which raised for several outputs), and the information-theoretic methods
+  accept such kernels.
+
 4.11.1 (2026-10-28)
 -------------------
 

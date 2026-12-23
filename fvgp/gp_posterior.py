@@ -20,9 +20,11 @@ class GPposterior:
         self.data = data
         self.trainer = trainer
 
-    def compute_covariances(self, x1, x2, hps):
-        """Direct, dense kernel evaluation. For the small (n_pred x n_pred) blocks."""
-        return self.prior.compute_covariances(x1, x2, hps)
+    def compute_covariances(self, x1, x2, hps, dense=True):
+        """Direct kernel evaluation, for the small (n_pred x n_pred) blocks. A gp2Scale kernel may
+        return a sparse matrix; it is densified unless ``dense=False``."""
+        cov = self.prior.compute_covariances(x1, x2, hps)
+        return self._dense(cov) if dense else cov
 
     def cross_covariance(self, x_pred, hps):
         """k(x_data, x_pred). Distributed and sparse under gp2Scale, dense otherwise."""
@@ -46,7 +48,6 @@ class GPposterior:
     def _new_KVinvY(self, K, V, m):
         """KVinvY for explicit hyperparameters; ``"low_rank"`` keeps K and the noise vector apart."""
         if self.kv_mode in ("low_rank", "kronecker"): return self.compute_new_KVinvY(None, m, K=K, V=V)
-        if np.ndim(V) == 1: V = np.diag(V)
         return self.compute_new_KVinvY(self.addKV(K, V), m)
 
     def compute_prior_covariance_matrix(self, x_data, hyperparameters):
@@ -322,10 +323,11 @@ class GPposterior:
     def _posterior_covariance(self, x_in, variance_only, add_noise):
         """Posterior variances, and unless ``variance_only`` the covariance, at the index points ``x_in``."""
         k = self.cross_covariance(x_in, self.hyperparameters)
-        kk = self.compute_covariances(x_in, x_in, self.hyperparameters)
+        # the variances need only the diagonal, so a sparse kk stays sparse there
+        kk = self.compute_covariances(x_in, x_in, self.hyperparameters, dense=not variance_only)
         if variance_only:
             S = None
-            v = np.diag(kk) - self._cross_solve_diagonal(k)
+            v = kk.diagonal() - self._cross_solve_diagonal(k)
         else:
             S = kk - self._cross_solve_product(k)
             v = np.array(np.diag(S))

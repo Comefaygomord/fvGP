@@ -8026,3 +8026,47 @@ def test_small_cross_covariances_never_reach_the_cluster(client, monkeypatch):
     del gp
     gc.collect()
     client.run(lambda: None)
+
+
+def _sparse_kernel_gp_and_dense_reference(client, y_columns=1):
+    """A gp2Scale GP whose kernel returns sparse matrices, and the dense GP with the same kernel."""
+    rng = np.random.default_rng(3)
+    x = rng.random((150, 2))
+    y = np.column_stack([np.sin(5.0 * x[:, 0]), np.cos(4.0 * x[:, 1])])[:, :y_columns]
+    common = dict(init_hyperparameters=np.array([1.0, 0.3, 0.3]),
+                  noise_variances=rng.uniform(0.005, 0.02, len(x)))
+    gp = GP(x, y, kernel_function=wendland_anisotropic_gp2Scale_cpu_sparse, gp2Scale=True,
+            gp2Scale_batch_size=50, dask_client=client, linalg_mode="sparseLU", **common)
+    reference = GP(x, y, kernel_function=lambda a, b, h: wendland_anisotropic_gp2Scale_cpu_sparse(a, b, h).toarray(),
+                   **common)
+    return gp, reference, np.vstack([rng.random((5, 2)), x[:2]])
+
+
+def test_gp2Scale_posterior_mean_at_other_hyperparameters_matches_dense(client):
+    """posterior_mean(hyperparameters=...) expanded the noise vector to a dense N x N matrix,
+    which cannot be added to a sparse K."""
+    gp, reference, x_pred = _sparse_kernel_gp_and_dense_reference(client)
+    hps = np.array([1.7, 0.2, 0.4])
+    mean = gp.posterior_mean(x_pred, hyperparameters=hps)["m(x)"]
+    assert np.allclose(mean, reference.posterior_mean(x_pred, hyperparameters=hps)["m(x)"], rtol=0, atol=1e-10)
+    assert not np.allclose(mean, gp.posterior_mean(x_pred)["m(x)"])
+
+
+@pytest.mark.parametrize("y_columns", [1, 2])
+def test_gp2Scale_posterior_covariance_with_a_sparse_kernel_matches_dense(client, y_columns):
+    """The sparse prior block k(x_pred, x_pred) broke variance_only=True, made S an np.matrix
+    (an error for several outputs) and broke the information-theoretic quantities."""
+    gp, reference, x_pred = _sparse_kernel_gp_and_dense_reference(client, y_columns)
+    assert sparse.issparse(gp.prior.compute_covariances(x_pred, x_pred, gp.hyperparameters))
+    for kwargs in ({"variance_only": True}, {"variance_only": True, "add_noise": True}, {}):
+        result = gp.posterior_covariance(x_pred, **kwargs)
+        expected = reference.posterior_covariance(x_pred, **kwargs)
+        for key in ("v(x)", "S"):
+            if expected[key] is None:
+                assert result[key] is None
+                continue
+            assert type(result[key]) is np.ndarray and result[key].shape == expected[key].shape
+            assert np.allclose(result[key], expected[key], rtol=0, atol=1e-10)
+    # x_pred without the data points: there the joint prior is singular up to its jitter
+    for method, key in (("gp_relative_information_entropy", "RIE"), ("gp_total_correlation", "total correlation")):
+        assert np.allclose(getattr(gp, method)(x_pred[:5])[key], getattr(reference, method)(x_pred[:5])[key])
