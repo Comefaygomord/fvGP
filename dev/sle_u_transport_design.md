@@ -111,7 +111,7 @@ I propose fixed landmarks for a first version, with a new landmark set as an exp
 
 None of them involves U.
 
-1. The two bugs in Section 4 of the audit. The first, `posterior_mean(x, hyperparameters=...)`, stays in the way here. The second, `variance_only=True`, disappears for SLE if `kernel.full` returns a dense block.
+1. The two bugs in Section 4 of the audit are now fixed on the fork's master ([PR 1](https://github.com/Comefaygomord/fvGP/pull/1)), but not in the fvGP version read here nor in the PyPI release 4.11.1. The end-to-end and gpCAM checks give the same results on that master [V].
 2. A GP with sparseLU cannot be deep-copied or pickled: `cannot pickle 'SuperLU' object` [V]. gpCAM's greedy batches make such a copy.
 3. Without gp2Scale, a kernel that returns a sparse matrix cannot append data: `ValueError` [V].
 
