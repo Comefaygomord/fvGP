@@ -5,6 +5,7 @@ from .kernels import *
 from .gp2Scale_covariance import (distributed_covariance, stack_augmented_covariance,
                                   should_distribute, _as_csr)
 from loguru import logger
+from scipy.sparse import issparse
 warnings.simplefilter("once", UserWarning)
 
 
@@ -109,7 +110,9 @@ class GPprior:
         if self.gp2Scale and self.client is not None:
             self.x_data_scatter_future = self._scatter(self.x_data)
 
+        self._fit_kernel_to_data()
         self.m, self.K = self._compute_prior(self.x_data, self.hyperparameters)
+        self.U = self.compute_low_rank_factor(self.x_data, self.hyperparameters)
         logger.debug("Prior successfully initialized.")
 
     ##############################################################
@@ -176,8 +179,38 @@ class GPprior:
     ################################################################
     #START: FUNCTIONS THAT ALLOW INTERACTING WITH THE CLASS#########
     ################################################################
+    @property
+    def split(self):
+        """Whether the kernel is split, K = S + U U^T: calling it gives S alone, and it has the
+        methods ``low_rank_factor(x, hps)`` and ``full(x1, x2, hps)``; see :py:mod:`fvgp.sle`."""
+        return hasattr(self.kernel, "low_rank_factor")
+
+    def _fit_kernel_to_data(self):
+        """Let a kernel that depends on the data set (``for_data(x)``) follow it.
+
+        True if the kernel changed, and with it the covariance of the old points: an append
+        must then recompute K. The user's kernel object is never modified, ``for_data``
+        returns another one.
+        """
+        if not hasattr(self.kernel, "for_data"): return False
+        kernel = self.kernel.for_data(self.x_data)
+        changed = kernel is not self.kernel
+        self.kernel = kernel
+        return changed
+
+    def compute_low_rank_factor(self, x, hyperparameters):
+        """U(x), (len(x), Q), of a split kernel; None for any other."""
+        if not self.split: return None
+        return np.asarray(self.kernel.low_rank_factor(x, hyperparameters), dtype=float)
+
     def augment_state_data(self):
+        """The prior after an append; False if the old block of K had to be recomputed too."""
+        if self._fit_kernel_to_data():
+            logger.debug("The kernel changed with the data: K is recomputed instead of augmented.")
+            self.update_state_data()
+            return False
         self.m, self.K = self._update_prior(self.x_old, self.x_new, self.hyperparameters)
+        self.U = self.compute_low_rank_factor(self.x_data, self.hyperparameters)
         if self.gp2Scale and self.client is not None:
             # Refresh the persistent x_data scatter so it reflects the full post-append
             # dataset.  Overwrite (no explicit release): the old future loses its only
@@ -186,6 +219,7 @@ class GPprior:
             # a `del gp; gc.collect(); client.run(lambda: None)` between them.
             self.x_data_scatter_future = self._scatter(self.x_data)
         logger.debug("Prior mean and covariance updated after data augmentation.")
+        return True
 
     def update_state_data(self):
         """
@@ -196,15 +230,18 @@ class GPprior:
             # Full data change: refresh the persistent scatter before rebuilding K.
             # Overwrite (no explicit release); the old future is GC'd at a quiet moment.
             self.x_data_scatter_future = self._scatter(self.x_data)
+        self._fit_kernel_to_data()
         self.m, self.K = self._compute_prior(self.x_data, self.hyperparameters)
+        self.U = self.compute_low_rank_factor(self.x_data, self.hyperparameters)
         logger.debug("Prior mean and covariance updated after data change.")
 
     def update_state_hyperparameters(self):
         self.m, self.K = self._compute_prior(self.x_data, self.hyperparameters)
+        self.U = self.compute_low_rank_factor(self.x_data, self.hyperparameters)
         logger.debug("Prior mean and covariance updated after hyperparameter change.")
 
     def compute_prior_covariance_matrix(self, x, hyperparameters):
-        """computes the prior covariance matrix from the kernel"""
+        """computes the prior covariance matrix from the kernel; S alone for a split kernel"""
         if self.gp2Scale:
             # Every caller of this method hands over the current training set, so the
             # persistent scatter is the right one to slice -- but only reuse it when the
@@ -215,7 +252,7 @@ class GPprior:
             if future is not None and len(x) != len(self.x_data): future = None
             K = self._gp2Scale_covariance(x, x, hyperparameters, symmetric=True, x1_future=future)
         else:
-            K = self.compute_covariances(x, x, hyperparameters)
+            K = self._kernel_block(x, x, hyperparameters)
         return K
 
     def compute_data_cross_covariance(self, x_pred, hyperparameters):
@@ -226,6 +263,9 @@ class GPprior:
         same distributed assembler as the prior and comes back sparse, so a posterior
         mean never materializes an (N x n_pred) dense array.  Below one batch of data
         there is nothing to gain from the cluster, so the kernel is called directly.
+
+        For a split kernel this is its sparse part s(x_data, x_pred); the posterior adds
+        U u(x_pred)^T itself, so that nothing dense is formed here.
         """
         if self.gp2Scale and self.client is not None:
             # _gp2Scale_covariance decides for itself whether this shape is worth
@@ -233,10 +273,15 @@ class GPprior:
             # count, which is true for any real dataset however few columns are asked for.
             return self._gp2Scale_covariance(self.x_data, x_pred, hyperparameters,
                                              x1_future=self.x_data_scatter_future)
-        return self.compute_covariances(self.x_data, x_pred, hyperparameters)
+        return self._kernel_block(self.x_data, x_pred, hyperparameters)
 
     def compute_covariances(self, x1, x2, hps):
-        """computes the covariances via k(x,x')"""
+        """computes the covariances via k(x,x'); the full, dense kernel also when it is split"""
+        if self.split: return self.kernel.full(x1, x2, hps)
+        return self._kernel_block(x1, x2, hps)
+
+    def _kernel_block(self, x1, x2, hps):
+        """What the kernel returns when called, as on the gp2Scale workers: S for a split kernel"""
         if self.k_n_params == 3:
             return self.kernel(x1, x2, hps)
         elif self.k_n_params == 4:
@@ -386,9 +431,12 @@ class GPprior:
             finally:
                 x_new_future.release()
             K = stack_augmented_covariance(self.K, B, D)
+        elif issparse(self.K):
+            K = stack_augmented_covariance(self.K, self._kernel_block(x_old, x_new, hyperparameters),
+                                           self._kernel_block(x_new, x_new, hyperparameters))
         else:
-            k = self.compute_covariances(x_old, x_new, hyperparameters)
-            kk = self.compute_covariances(x_new, x_new, hyperparameters)
+            k = self._kernel_block(x_old, x_new, hyperparameters)
+            kk = self._kernel_block(x_new, x_new, hyperparameters)
             K = np.block([
                 [self.K, k],
                 [k.T, kk]
@@ -442,7 +490,7 @@ class GPprior:
         # support-aware kernel already returns sparse and passes straight through.
         if not should_distribute(len(x1), len(x2), self.batch_size,
                                  self.gp2Scale_distribution):
-            return _as_csr(self.compute_covariances(x1, x2, hyperparameters))
+            return _as_csr(self._kernel_block(x1, x2, hyperparameters))
 
         own1 = x1_future is None
         if own1: x1_future = self._scatter(x1)
@@ -628,6 +676,7 @@ class GPprior:
             _dm_dh=self._dm_dh,
             m=self.m,
             K=self.K,
+            U=self.U,
             x_data_scatter_future=None,
             _default_mean=self._default_mean,
             user_kernel_grad=self.user_kernel_grad

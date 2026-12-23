@@ -2,6 +2,8 @@
 
 *For discussion with Marcus, December 23, 2026. Follows the [WP1 audit](sle_wp1_interface_audit.md). Code read: fvGP `60aaf12`, gpCAM `94d2326`. No library code was changed.*
 
+> **Update, December 23:** option C is implemented; see [sle_landmarks.md](sle_landmarks.md). The rebuild that Section 5 worries about costs about one likelihood evaluation, and the fit now holds down to zero.
+
 **Proposal.** Let the kernel be an object that returns S when called, as today, and has two extra methods: one for U, one for the exact kernel at prediction points. fvGP detects them and adds the Woodbury terms around whichever solver is already selected. gpCAM needs no new argument.
 
 A prototype of this, patched in at run time, matches dense computations to 3e-10 in the log likelihood and 5e-11 in the posterior mean, through real gp2Scale workers (n = 2000, sparseLU).

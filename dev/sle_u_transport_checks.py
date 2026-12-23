@@ -1,5 +1,8 @@
 """Measurements behind dev/sle_u_transport_design.md.
 
+Written against fvGP at 60aaf12, before the feature existed: `prototype()` patches methods that
+the implementation has since changed, so run it there.
+
     OMP_NUM_THREADS=2 python dev/sle_u_transport_checks.py [endtoend|solvers|compress|prior|append|gpcam]
 
 Prototypes the recommended interface without touching the library: `prototype()` patches

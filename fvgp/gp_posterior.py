@@ -30,6 +30,10 @@ class GPposterior:
         """k(x_data, x_pred). Distributed and sparse under gp2Scale, dense otherwise."""
         return self.prior.compute_data_cross_covariance(x_pred, hps)
 
+    def low_rank_factor(self, x, hps):
+        """u(x) of a split kernel K = S + U U^T, None for any other kernel."""
+        return self.prior.compute_low_rank_factor(x, hps)
+
     def compute_mean(self, x, hps):
         return self.prior.compute_mean(x, hps)
 
@@ -42,13 +46,13 @@ class GPposterior:
     def KVsolve(self, v):
         return self.kv.solve(v)
 
-    def compute_new_KVinvY(self, KV, m, K=None, V=None):
-        return self.kv.compute_new_KVinvY(KV, m, K=K, V=V)
+    def compute_new_KVinvY(self, KV, m, K=None, V=None, U=None):
+        return self.kv.compute_new_KVinvY(KV, m, K=K, V=V, U=U)
 
-    def _new_KVinvY(self, K, V, m):
+    def _new_KVinvY(self, K, V, m, U=None):
         """KVinvY for explicit hyperparameters; ``"low_rank"`` keeps K and the noise vector apart."""
         if self.kv_mode in ("low_rank", "kronecker"): return self.compute_new_KVinvY(None, m, K=K, V=V)
-        return self.compute_new_KVinvY(self.addKV(K, V), m)
+        return self.compute_new_KVinvY(self.addKV(K, V), m, V=V, U=U)
 
     def compute_prior_covariance_matrix(self, x_data, hyperparameters):
         return self.prior.compute_prior_covariance_matrix(x_data, hyperparameters)
@@ -108,6 +112,10 @@ class GPposterior:
         return self.prior.K
 
     @property
+    def U(self):
+        return self.prior.U
+
+    @property
     def m(self):
         return self.prior.m
 
@@ -147,6 +155,7 @@ class GPposterior:
         usable on small problems and the user should know that the sparsity they asked
         for is being thrown away here.
         """
+        if self.U is not None: return self._dense(self.K) + self.U @ self.U.T
         if not issparse(self.K): return self.K
         warnings.warn(
             "This method assembles a joint covariance over data and prediction points, "
@@ -155,13 +164,19 @@ class GPposterior:
             "small problems. Consider posterior_covariance instead.")
         return self.K.toarray()
 
-    def _cross_solve_product(self, k, chunk_size=None):
+    def _cross_chunk(self, k, u, start, end):
+        """Columns of k(x_data, x_pred), dense: of k itself, or of s + U u^T for a split kernel."""
+        chunk = self._dense(k[:, start:end])
+        return chunk if u is None else chunk + self.U @ u[start:end].T
+
+    def _cross_solve_product(self, k, chunk_size=None, u=None):
         """``k.T @ KV^-1 @ k``, evaluated in column chunks.
 
         The solve is dense whatever ``k`` is -- ``KV^-1`` is dense even when ``KV`` is not
         -- so chunking over prediction points is what keeps the intermediate at
         (N x chunk) rather than (N x n_pred). ``k`` itself stays sparse throughout under
-        gp2Scale; only the chunk handed to the solver is densified.
+        gp2Scale; only the chunk handed to the solver is densified. With ``u``, the low-rank
+        rows of the prediction points, the cross-covariance is k + U u^T.
         """
         n_pred = k.shape[1]
         if chunk_size is None: chunk_size = n_pred if not self.gp2Scale else self.batch_size
@@ -169,14 +184,15 @@ class GPposterior:
         product = np.empty((n_pred, n_pred))
         for start in range(0, n_pred, chunk_size):
             end = min(start + chunk_size, n_pred)
-            solved = self.KVsolve(self._dense(k[:, start:end]))
+            solved = np.asarray(self.KVsolve(self._cross_chunk(k, u, start, end)))
             product[:, start:end] = np.asarray(k.T @ solved)
+            if u is not None: product[:, start:end] += u @ (self.U.T @ solved)
         return product
 
-    def _cross_solve_diagonal(self, k, chunk_size=None):
+    def _cross_solve_diagonal(self, k, chunk_size=None, u=None):
         """``diag(k.T @ KV^-1 @ k)`` in the chunks of :py:meth:`_cross_solve_product`, without
         forming the (n_pred x n_pred) product."""
-        if self.KVinv is not None:
+        if self.KVinv is not None and u is None:   # for a split kernel KVinv inverts S + V only
             # The explicit-inverse modes are dense in N anyway, so densifying k costs
             # nothing here, and the einsum gets the variances without ever forming S.
             k_dense = self._dense(k)
@@ -187,7 +203,7 @@ class GPposterior:
         diagonal = np.empty(n_pred)
         for start in range(0, n_pred, chunk_size):
             end = min(start + chunk_size, n_pred)
-            k_chunk = self._dense(k[:, start:end])
+            k_chunk = self._cross_chunk(k, u, start, end)
             diagonal[start:end] = np.einsum('ij,ij->j', k_chunk, np.asarray(self.KVsolve(k_chunk)))
         return diagonal
 
@@ -269,7 +285,8 @@ class GPposterior:
         K = self.compute_prior_covariance_matrix(self.x_data, hyperparameters)
         V = self.calculate_V(self.x_data, hyperparameters)
         m = self.compute_mean(self.x_data, hyperparameters)
-        return self._new_KVinvY(K, V, m), hyperparameters
+        U = self.low_rank_factor(self.x_data, hyperparameters)
+        return self._new_KVinvY(K, V, m, U=U), hyperparameters
 
     ##########################################################
     def posterior_mean(self, x_pred, hyperparameters=None, x_out=None):
@@ -283,6 +300,11 @@ class GPposterior:
             # use of k here, so the posterior mean never materializes an (N x n_pred) array.
             k = self.cross_covariance(x_in, hyperparameters)
             m = self.mean_columns(self.compute_mean(x_in, hyperparameters)) + np.asarray(k.T @ KVinvY)
+            u = self.low_rank_factor(x_in, hyperparameters)
+            if u is not None:
+                U = self.U if hyperparameters is self.hyperparameters else \
+                    self.low_rank_factor(self.x_data, hyperparameters)
+                m = m + u @ (U.T @ KVinvY)
         return self._mean_result(x_pred, x_out, self._per_output(m, x_out))
 
     def posterior_mean_grad(self, x_pred, hyperparameters=None, x_out=None, direction=None, component=None):
@@ -323,13 +345,14 @@ class GPposterior:
     def _posterior_covariance(self, x_in, variance_only, add_noise):
         """Posterior variances, and unless ``variance_only`` the covariance, at the index points ``x_in``."""
         k = self.cross_covariance(x_in, self.hyperparameters)
+        u = self.low_rank_factor(x_in, self.hyperparameters)
         # the variances need only the diagonal, so a sparse kk stays sparse there
         kk = self.compute_covariances(x_in, x_in, self.hyperparameters, dense=not variance_only)
         if variance_only:
             S = None
-            v = kk.diagonal() - self._cross_solve_diagonal(k)
+            v = kk.diagonal() - self._cross_solve_diagonal(k, u=u)
         else:
-            S = kk - self._cross_solve_product(k)
+            S = kk - self._cross_solve_product(k, u=u)
             v = np.array(np.diag(S))
         if np.any(v < -0.0001):
             warnings.warn(

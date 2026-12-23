@@ -4893,7 +4893,7 @@ def test_posterior_warns_and_clips_negative_variances():
     gp = _tiny_gp()
     xp = np.random.rand(4, 2)
 
-    def inflated(k, chunk_size=None):
+    def inflated(k, chunk_size=None, u=None):
         return np.eye(k.shape[1]) * 10.0
 
     gp.posterior._cross_solve_product = inflated

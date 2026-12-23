@@ -558,6 +558,51 @@ class LowRankPlusDiagonal:
         return float(np.sum(np.log(self.d)) + 2.0 * np.sum(np.log(np.diag(self._C_factor[0]))))
 
 
+class SparsePlusLowRank:
+    """C = A + U U^T, solved and log-determined through a solver for A alone.
+
+    ``A`` = S + V is sparse and stays with whichever solver ``linalg_mode`` selects; ``U``
+    (N x Q) is the low-rank part of a split kernel (:py:class:`fvgp.sle.SLEKernel`). Given
+    P = A^-1 U and M = I + U^T P (Q x Q, eigenvalues >= 1):
+
+    * solve: C^-1 b = A^-1 b - P M^-1 U^T A^-1 b     (Woodbury)
+    * log|C| = log|A| + log|M|                       (matrix determinant lemma)
+    """
+
+    def __init__(self, U, P):
+        self.U, self.P = U, P
+        M = np.eye(U.shape[1]) + U.T @ P
+        # P comes from an iterative solver in some modes, so M is symmetric only up to its tolerance
+        self._M_factor = cho_factor(0.5 * (M + M.T), lower=True)
+
+    def correct(self, X):
+        """C^-1 b, given X = A^-1 b."""
+        return X - self.P @ cho_solve(self._M_factor, self.U.T @ X)
+
+    def logdet_correction(self):
+        """log|C| - log|A|."""
+        return 2.0 * float(np.sum(np.log(np.diag(self._M_factor[0]))))
+
+
+def compress_low_rank_factor(U, noise_variances, args=None):
+    """U V_p, with V_p the eigenvectors of U^T U that matter against the noise.
+
+    Eigenvalues up to ``args["low_rank_compression_tol"]`` (default 1e-8, None to keep U as it
+    is) times the smallest noise variance are dropped. The cut is relative to the noise, not to
+    the largest eigenvalue, because that is what bounds the error: log|A + U U^T| changes by at
+    most the sum of the dropped eigenvalues over the smallest noise variance, whatever N is.
+    Block CG breaks down on a numerically rank-deficient U, and every solver gets fewer
+    right-hand sides. ``noise_variances`` is a vector or a (dense or sparse) noise matrix, whose
+    diagonal then sets the scale.
+    """
+    tol = _normalize_args(args).get("low_rank_compression_tol", 1e-8)
+    if tol is None: return U
+    V = noise_variances
+    noise = float(np.min(V if np.ndim(V) == 1 and not sparse.issparse(V) else V.diagonal()))
+    eigenvalues, vectors = np.linalg.eigh(U.T @ U)
+    return U @ vectors[:, eigenvalues > float(tol) * noise]
+
+
 def _pivoted_cholesky(K, rank, tol):
     """At most ``rank`` steps of a diagonally pivoted Cholesky factorization of the PSD ``K``.
 

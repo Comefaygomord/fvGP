@@ -144,6 +144,9 @@ class GPkv:
         self.low_rank_factor = None
         # GP(multi_task_mode='kronecker'): the KroneckerFactorization of the current K + V
         self.kronecker_factor = None
+        # split kernels, K = S + U U^T: the SparsePlusLowRank of the current state, around the
+        # factorization of S + V that the mode keeps
+        self.split_factor = None
         self.allowed_modes = ["Chol", "CholInv", "Inv", "sparseMINRES", "sparseCG",
                               "sparseLU", "sparseMINRESpre", "sparseCGpre", "low_rank_<r>",
                               "sparseMINRESpre_<type>", "sparseCGpre_<type>",
@@ -155,6 +158,9 @@ class GPkv:
         elif self.gp2Scale: self.mode = self._set_gp2Scale_mode(K)
         elif linalg_mode is not None: self.mode = linalg_mode
         else: self.mode = "Chol"
+        if self.U is not None and self.mode in ("low_rank", "kronecker"):
+            raise ValueError(f"A kernel split into sparse and low-rank parts cannot be combined with "
+                             f"mode {self.mode!r}; use a solver for the sparse part, e.g. 'sparseLU'.")
         self._refresh(rank_n_update=False)
 
     @property
@@ -184,6 +190,10 @@ class GPkv:
     @property
     def V(self):
         return self.likelihood.V
+
+    @property
+    def U(self):
+        return self.prior.U
     
     @property
     def compute_device(self):
@@ -528,9 +538,19 @@ class GPkv:
         logger.debug("KV factorization set")
         logger.debug("Solve in progress")
         y_mean = self.y_data - self.mean_columns(m)
-        x0 = self.KVinvY if rank_n_update else None
-        self.KVinvY = self.solve(y_mean, x0=x0).reshape(y_mean.shape)
+        if self.U is not None:
+            # one pass over the columns [y - m, U]; the old KVinvY solves another system, no x0
+            U = self._compressed(self.U, V)
+            X = self._solve_KV(np.hstack([y_mean, U]))
+            self.split_factor = SparsePlusLowRank(U, X[:, y_mean.shape[1]:])
+            self.KVinvY = self.split_factor.correct(X[:, :y_mean.shape[1]])
+        else:
+            x0 = self.KVinvY if rank_n_update else None
+            self.KVinvY = self.solve(y_mean, x0=x0).reshape(y_mean.shape)
         self.logdet_KV = self.logdet()
+
+    def _compressed(self, U, V):
+        return compress_low_rank_factor(U, V, args=self.args)
 
     def set_KV(self, KV):
         if self.mode == "Chol":
@@ -625,15 +645,21 @@ class GPkv:
         """The ``"kronecker"`` factorization of K + V; K the list of factors, V the noise vector (one per input)."""
         return calculate_kronecker_factorization(K, V)
 
-    def compute_new_KVinvY(self, KV, m, x0=None, K=None, V=None):
+    def compute_new_KVinvY(self, KV, m, x0=None, K=None, V=None, U=None):
         """Recompute KVinvY for a given KV and m without updating state (used during training).
 
         ``x0`` (optional) is forwarded to iterative solvers as a warm-start; passing
         the previous iteration's KVinvY can substantially cut iteration counts when
         successive hyperparameters are close. In ``"low_rank"`` mode pass ``K`` and the noise
         vector ``V`` instead; ``KV`` may then be None. Kronecker mode likewise takes the factor
-        list ``K`` and the noise ``V``.
+        list ``K`` and the noise ``V``. ``U`` is the low-rank part of a split kernel at the same
+        hyperparameters; ``KV`` is then S + V, and ``V`` is needed as well.
         """
+        if U is not None:
+            U = self._compressed(U, V)
+            y_mean = self.y_data - self.mean_columns(m)
+            X = self._solve_new_KV(KV, np.hstack([y_mean, U]), None)
+            return SparsePlusLowRank(U, X[:, y_mean.shape[1]:]).correct(X[:, :y_mean.shape[1]])
         if self.mode == "kronecker":
             return self.kronecker_factorization(K, V).solve(self.y_data - self.mean_columns(m))
         y_mean = self.y_data - self.mean_columns(m)
@@ -641,6 +667,10 @@ class GPkv:
             if K is None or V is None:
                 raise ValueError("linalg_mode 'low_rank' needs K and the noise vector V separately.")
             return self.low_rank_factorization(K, V).solve(y_mean).reshape(y_mean.shape)
+        return self._solve_new_KV(KV, y_mean, x0)
+
+    def _solve_new_KV(self, KV, y_mean, x0):
+        """KV^-1 y_mean for a trial KV, in the current mode and without touching the state."""
         x0 = self._record_evaluation(KV, x0)
         if self.gp2Scale:
             mode = self._set_gp2Scale_mode(KV)
@@ -703,13 +733,20 @@ class GPkv:
         self.last_logdet_info = info
         return logdet
 
-    def compute_new_KVlogdet_KVinvY(self, K, V, m, x0=None):
+    def compute_new_KVlogdet_KVinvY(self, K, V, m, x0=None, U=None):
         """
         Compute KVinvY and log|KV| jointly in one factorization pass (used during training).
         No state is updated.
 
-        ``x0`` (optional) is forwarded to iterative solvers as a warm-start.
+        ``x0`` (optional) is forwarded to iterative solvers as a warm-start; it is ignored with
+        ``U``, the low-rank part of a split kernel, for which ``K`` is the sparse part S.
         """
+        if U is not None:
+            U = self._compressed(U, V)
+            y_mean = self.y_data - self.mean_columns(m)
+            X, logdet = self._new_KVlogdet_solve(self.addKV(K, V), np.hstack([y_mean, U]), None)
+            factor = SparsePlusLowRank(U, X[:, y_mean.shape[1]:])
+            return factor.correct(X[:, :y_mean.shape[1]]), logdet + factor.logdet_correction()
         if self.mode == "kronecker":   # exact and deterministic: the factors' eigendecompositions
             factor = self.kronecker_factorization(K, V)
             return factor.solve(self.y_data - self.mean_columns(m)), factor.logdet()
@@ -717,9 +754,11 @@ class GPkv:
             factor = self.low_rank_factorization(K, V)
             y_mean = self.y_data - self.mean_columns(m)
             return factor.solve(y_mean).reshape(y_mean.shape), factor.logdet()
-        KV = self.addKV(K, V)
+        return self._new_KVlogdet_solve(self.addKV(K, V), self.y_data - self.mean_columns(m), x0)
+
+    def _new_KVlogdet_solve(self, KV, y_mean, x0):
+        """KV^-1 y_mean and log|KV| for a trial KV, in the current mode and without touching the state."""
         x0 = self._record_evaluation(KV, x0)
-        y_mean = self.y_data - self.mean_columns(m)
         if self.gp2Scale:
             mode = self._set_gp2Scale_mode(KV)
         else:
@@ -801,6 +840,12 @@ class GPkv:
             raise Exception("K+V not possible with the given formats")
 
     def solve(self, b, x0=None):
+        """(K+V)^-1 b for the current state; for a split kernel K = S + U U^T."""
+        if self.split_factor is None: return self._solve_KV(b, x0=x0)
+        return self.split_factor.correct(self._solve_KV(b))
+
+    def _solve_KV(self, b, x0=None):
+        """Solve with the matrix the mode factored: K + V, or S + V for a split kernel."""
         # x0 shape normalization (zero-pad / column-broadcast) is handled inside
         # the sparse iterative solvers in gp_lin_alg, so no shaping is needed here.
         if self.mode == "kronecker":
@@ -841,6 +886,11 @@ class GPkv:
         """
         Compute log|KV| in the current mode without updating state. Used during training for the log-likelihood.
         """
+        correction = 0.0 if self.split_factor is None else self.split_factor.logdet_correction()
+        return self._logdet_KV() + correction
+
+    def _logdet_KV(self):
+        """The log-determinant of the matrix the mode factored: K + V, or S + V for a split kernel."""
         if self.mode == "kronecker": return self.kronecker_factor.logdet()
         if self.mode == "low_rank": return self.low_rank_factor.logdet()
         if self.mode == "Chol": return calculate_Chol_logdet(self.Chol_factor, compute_device=self.compute_device, args=self.args)
@@ -881,6 +931,7 @@ class GPkv:
             Preconditioner_failure=self.Preconditioner_failure,
             low_rank_factor=self.low_rank_factor,
             kronecker_factor=self.kronecker_factor,
+            split_factor=self.split_factor,
             custom_obj=self.custom_obj,
             allowed_modes=self.allowed_modes,
             last_logdet_variance=self.last_logdet_variance,
@@ -905,6 +956,7 @@ class GPkv:
             ("Preconditioner_failure", None),
             ("low_rank_factor", None),
             ("kronecker_factor", None),
+            ("split_factor", None),
             ("Preconditioner_fingerprint", None),
             ("Warm_start_fingerprint", None),
             ("Settled_steps", 0),
