@@ -8,8 +8,25 @@ git history and the release tags.
 Unreleased
 ----------
 
+Changes
+~~~~~~~
+
+* **Split kernels, K = S + U U^T, with S sparse and U of low rank** -- kernels that are dense
+  but become sparse once a low-rank far field is taken out. A kernel object that returns S when
+  called and has the methods ``low_rank_factor(x, hps)`` (U) and ``full(x1, x2, hps)`` (the
+  kernel itself) works in ``GP`` with every solver for S + V except ``low_rank_<r>`` and
+  Kronecker mode, under gp2Scale too, whose workers only see S. Such a GP's ``K`` property is S.
+  Gradients are central differences of the likelihood and need an exact log-determinant.
+* ``fvgp.sle.SLEKernel``: the sparse landmark embedding kernel in that form, for any distance
+  measure, with functions to choose the landmarks.
+* A kernel with a method ``for_data(x)`` can follow the data: when it returns another kernel
+  after an append, K is recomputed in full instead of augmented.
+
 Bug fixes
 ~~~~~~~~~
+
+* Appending data to a GP without gp2Scale whose kernel returns sparse matrices raised a
+  ``ValueError``.
 
 * gp2Scale with a kernel that returns sparse matrices (e.g.
   ``wendland_anisotropic_gp2Scale_cpu_sparse``): ``posterior_mean(x, hyperparameters=...)``

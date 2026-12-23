@@ -1,0 +1,256 @@
+"""The sparse landmark embedding (SLE) kernel, split so that gp2Scale can use it.
+
+A point x is embedded by its bumps around m landmarks, phi_l(x) = b(rho(x, z_l)), and the
+kernel is a Matern (or RBF) function of the distance between embeddings,
+
+    k(x, x') = sigma^2 kappa_1(w),   w = (q(x) + q(x') - 2 phi(x)^T phi(x')) / l^2,   q = |phi|^2.
+
+It is positive definite for any distance rho, but dense: two points sharing no landmark still
+have the covariance sigma^2 kappa_1((q(x) + q(x')) / l^2). Subtracting that far field leaves
+an exactly sparse, positive semi-definite S, and the far field itself has low rank, because
+kappa_1 is a positive mixture of exponentials, kappa_1(w) = sum_j omega_j exp(-tau_j w):
+
+    K = S + U U^T,   U_ij = sigma sqrt(omega_j) exp(-tau_j q(x_i) / l^2).
+
+:py:class:`SLEKernel` gives S when it is called -- all gp2Scale's workers ever compute -- and U
+and the full kernel through two methods. ``GP`` recognizes these and wraps the Woodbury
+identity around the solver of the sparse part (:py:class:`fvgp.gp_lin_alg.SparsePlusLowRank`).
+The derivation is in dev/sle_gp2scale_plan_rev2.md. The functions below the class choose landmarks.
+"""
+import copy
+
+import numpy as np
+import scipy.sparse as sparse
+from scipy.spatial import cKDTree
+from scipy.spatial.distance import cdist
+from scipy.special import gammaln
+
+_NU = (0.5, 1.5, 2.5, np.inf)
+
+
+def _kappa(w, nu):
+    """The inner kernel with unit variance and length scale, as a function of w = d^2."""
+    w = np.maximum(w, 0.0)
+    if nu == np.inf: return np.exp(-0.5 * w)
+    c = np.sqrt(2.0 * nu * w)
+    if nu == 0.5: return np.exp(-c)
+    if nu == 1.5: return (1.0 + c) * np.exp(-c)
+    return (1.0 + c + c * c / 3.0) * np.exp(-c)
+
+
+def _near(far, twice_overlap):
+    """w = far - twice_overlap, exactly zero where only round-off is left: for coincident embeddings,
+    where a Matern 1/2 kernel would turn 1e-16 into 1e-8."""
+    w = far - twice_overlap
+    return np.where(w <= 1e-14 * far, 0.0, w)
+
+
+def exponential_mixture(nu, tol=1e-10):
+    """Weights omega > 0 and rates tau with |kappa_1(w) - sum omega exp(-tau w)| < ~tol for all w >= 0.
+
+    A Matern kernel is a Gamma mixture of Gaussians, kappa_1(w) = E[exp(-nu w / (2 g))] with
+    g ~ Gamma(nu, 1). In t = log g the integrand is analytic and decays at both ends, where the
+    trapezoidal rule converges exponentially. The weights are normalized, so w = 0 is exact.
+    One exact term for the RBF kernel (nu = inf).
+    """
+    if nu == np.inf: return np.ones(1), np.full(1, 0.5)
+    step = 0.8 * np.pi ** 2 / np.log(10.0 / tol)
+    lower = (np.log(0.1 * tol) + gammaln(nu + 1.0)) / nu           # where the Gamma mass below falls under tol / 10
+    upper = np.log(np.log(10.0 / tol) + 4.0 * nu)                  # likewise above
+    t = np.arange(lower, upper + step, step)
+    omega = np.exp(nu * t - np.exp(t))
+    return omega / omega.sum(), 0.5 * nu * np.exp(-t)
+
+
+class SLEKernel:
+    """The SLE kernel as a split kernel, K = S + U U^T; pass it as ``GP(kernel_function=...)``.
+
+    Hyperparameters: ``[sigma^2, l, beta, r]``, or ``[sigma^2, l, beta, r_1, ..., r_D]`` with
+    ``ard=True``: signal variance, length scale in the embedding space, flatness and support
+    radius of the bumps. A bump amplitude would be redundant: only its ratio to l matters.
+    Mean and noise functions use the indices after these. A small radius makes S sparse, but
+    every data point should have a landmark within r of it: points outside all supports have
+    the same embedding, zero, and are perfectly correlated. See :py:meth:`hyperparameter_bounds`.
+
+    Parameters
+    ----------
+    landmarks : np.ndarray, list, "all" or "cover"
+        Landmark positions in the input space, fixed for good: data can be appended as with any
+        kernel. See :py:func:`farthest_point_landmarks` and the functions next to it.
+        ``"all"`` makes every data point a landmark, and ``"cover"`` every data point that has
+        no landmark within ``spacing``. These two follow the data: when the landmarks change
+        with an append, all of K changes, and ``GP`` recomputes it.
+    spacing : float, optional
+        The covering distance of ``landmarks="cover"``.
+    nu : float, optional
+        Smoothness of the inner Matern kernel: 0.5, 1.5 (default), 2.5, or ``np.inf`` for RBF.
+    distance : callable, optional
+        ``distance(x1, x2)`` returns the (len(x1), len(x2)) matrix of distances; any
+        dissimilarity with rho(x, x) = 0 is allowed, on any input space. Default: Euclidean,
+        with a k-d tree that never forms the dense matrix.
+    ard : bool, optional
+        One radius per input dimension; only with the default distance.
+    """
+
+    def __init__(self, landmarks, spacing=None, nu=1.5, distance=None, ard=False):
+        if nu not in _NU: raise ValueError(f"nu must be one of {_NU}, not {nu}.")
+        if ard and distance is not None: raise ValueError("ard=True needs the default, Euclidean distance.")
+        self.rule = landmarks if isinstance(landmarks, str) else None
+        if self.rule not in (None, "all", "cover"):
+            raise ValueError(f"landmarks must be positions, 'all' or 'cover', not {landmarks!r}.")
+        if (self.rule == "cover") != (spacing is not None):
+            raise ValueError("landmarks='cover' needs a spacing, and nothing else does.")
+        self.landmarks = None if self.rule else landmarks
+        self.spacing, self.nu, self.distance, self.ard = spacing, nu, distance, ard
+        self.omega, self.tau = exponential_mixture(nu)
+
+    # ---- the split-kernel interface of GP ----------------------------------------------
+    def __call__(self, x1, x2, hyperparameters):
+        """S(x1, x2), a sparse matrix: nonzero only where two points share a landmark."""
+        sigma2, length = hyperparameters[0], hyperparameters[1]
+        (phi1, q1), (phi2, q2) = self._embed(x1, hyperparameters), self._embed(x2, hyperparameters)
+        G = (phi1 @ phi2.T).tocoo()
+        far = (q1[G.row] + q2[G.col]) / length ** 2
+        near = _near(far, 2.0 * G.data / length ** 2)
+        return sparse.csr_matrix((sigma2 * (_kappa(near, self.nu) - _kappa(far, self.nu)), (G.row, G.col)),
+                                 shape=G.shape)
+
+    def low_rank_factor(self, x, hyperparameters):
+        """U(x), dense, (len(x), Q)."""
+        q = self._embed(x, hyperparameters)[1]
+        return np.sqrt(hyperparameters[0] * self.omega) * np.exp(-np.outer(q, self.tau) / hyperparameters[1] ** 2)
+
+    def full(self, x1, x2, hyperparameters):
+        """The kernel itself, dense."""
+        (phi1, q1), (phi2, q2) = self._embed(x1, hyperparameters), self._embed(x2, hyperparameters)
+        far = (q1[:, None] + q2[None, :]) / hyperparameters[1] ** 2
+        w = _near(far, 2.0 * (phi1 @ phi2.T).toarray() / hyperparameters[1] ** 2)
+        return hyperparameters[0] * _kappa(w, self.nu)
+
+    def for_data(self, x):
+        """This kernel if its landmarks fit the data ``x``, else a copy whose landmarks do."""
+        if self.rule is None: return self
+        if self.rule == "cover":
+            landmarks = cover_landmarks(x, self.spacing, self.landmarks, self.distance)
+        else: landmarks = x
+        if self.landmarks is not None and len(landmarks) == len(self.landmarks) and \
+                all(np.array_equal(a, b) for a, b in zip(landmarks, self.landmarks)): return self
+        kernel = copy.copy(self)
+        kernel.landmarks = landmarks
+        return kernel
+
+    # ---- hyperparameters ---------------------------------------------------------------
+    def n_hyperparameters(self, input_dim=1):
+        return 3 + (input_dim if self.ard else 1)
+
+    def hyperparameter_bounds(self, x, y):
+        """Bounds for training on (x, y), (H, 2).
+
+        The radius starts at the covering radius, the largest distance from a data point to its
+        nearest landmark (for ``"all"`` to its nearest other data point), so that no data point is
+        outside every support, and ends at the largest distance from a landmark. The upper end is
+        generous; lower it to bound the number of nonzeros of S, which is what decides the cost.
+        """
+        kernel = self.for_data(x)
+        variance = float(np.var(y)) or 1.0
+        nearest = nearest_landmark_distance(x, kernel.landmarks, self.distance, exclude_self=self.rule == "all")
+        # from one landmark, the triangle inequality gives half the largest distance at least
+        largest = float(np.max(_distances(x, kernel.landmarks[:1], self.distance)))
+        lower = max(1.05 * float(np.max(nearest)), 1e-3 * largest)
+        radius = [lower, max(2.0 * largest, 2.0 * lower)]
+        return np.array([[1e-2 * variance, 1e2 * variance], [5e-2, 5e1], [1e-1, 1e1]]
+                        + [radius] * (self.n_hyperparameters(np.shape(x)[1]) - 3 if self.ard else 1))
+
+    # ---- embedding ---------------------------------------------------------------------
+    def _embed(self, x, hyperparameters):
+        """phi(x), CSR (len(x), m), and its squared row norms q."""
+        beta, radius = hyperparameters[2], hyperparameters[3]
+        if self.landmarks is None:
+            raise ValueError(f"The landmarks {self.rule!r} are chosen from the data: use the kernel in a GP, "
+                             "or for_data(x).")
+        shape = (len(x), len(self.landmarks))
+        if self.distance is None:
+            scale = np.asarray(hyperparameters[3:3 + np.shape(x)[1]]) if self.ard else radius
+            pairs = cKDTree(np.asarray(x) / scale).sparse_distance_matrix(
+                cKDTree(np.asarray(self.landmarks) / scale), 1.0, output_type="ndarray")
+            i, j, u = pairs["i"], pairs["j"], pairs["v"] ** 2
+        else:
+            u = (np.asarray(self.distance(x, self.landmarks)) / radius) ** 2
+            i, j = np.nonzero(u < 1.0)
+            u = u[i, j]
+        inside = u < 1.0
+        b = np.exp(beta - beta / (1.0 - u[inside]))
+        phi = sparse.csr_matrix((b, (i[inside], j[inside])), shape=shape)
+        return phi, np.asarray(phi.multiply(phi).sum(axis=1)).ravel()
+
+
+##########################################################################
+# Choosing landmarks. All but k-means need only distances, so they work on any input space.
+##########################################################################
+def _distances(x1, x2, distance=None):
+    return np.asarray(cdist(x1, x2) if distance is None else distance(x1, x2))
+
+
+def _take(x, indices):
+    return [x[i] for i in indices] if isinstance(x, list) else x[indices]
+
+
+def nearest_landmark_distance(x, landmarks, distance=None, exclude_self=False):
+    """Distance from every point to its nearest landmark; its maximum is the covering radius.
+
+    ``exclude_self`` ignores one landmark at distance zero per point, for landmarks that are the
+    points themselves."""
+    k = 2 if exclude_self and len(landmarks) > 1 else 1
+    if distance is None: return cKDTree(landmarks).query(x, k=[k])[0][:, 0]
+    return np.partition(_distances(x, landmarks, distance), k - 1, axis=1)[:, k - 1]
+
+
+def random_landmarks(x, m, seed=0):
+    """``m`` data points drawn uniformly: follows the data density, may leave gaps."""
+    return _take(x, np.random.default_rng(seed).choice(len(x), size=min(m, len(x)), replace=False))
+
+
+def farthest_point_landmarks(x, m, distance=None, seed=0):
+    """``m`` data points, each the farthest from those before it: an even cover, whatever the density.
+
+    Its covering radius is at most twice the best possible for ``m`` landmarks (for a metric).
+    O(m len(x)) distances.
+    """
+    chosen = [int(np.random.default_rng(seed).integers(len(x)))]
+    nearest = _distances(x, _take(x, chosen), distance)[:, 0]
+    while len(chosen) < min(m, len(x)):
+        chosen.append(int(np.argmax(nearest)))
+        nearest = np.minimum(nearest, _distances(x, _take(x, chosen[-1:]), distance)[:, 0])
+    return _take(x, chosen)
+
+
+def kmeans_landmarks(x, m, seed=0, iterations=20):
+    """``m`` k-means centers: between the two above, dense where the data is. Euclidean inputs only."""
+    centers = np.array(random_landmarks(np.asarray(x, dtype=float), m, seed))
+    for _ in range(iterations):
+        label = cKDTree(centers).query(x)[1]
+        counts = np.bincount(label, minlength=len(centers))
+        for d in range(centers.shape[1]):
+            sums = np.bincount(label, weights=x[:, d], minlength=len(centers))
+            centers[:, d] = np.where(counts > 0, sums / np.maximum(counts, 1), centers[:, d])
+    return centers
+
+
+def cover_landmarks(x, spacing, landmarks=None, distance=None):
+    """Every point, in order, that has no landmark within ``spacing`` yet becomes one.
+
+    The number of landmarks follows from the extent of the data, not from its size. Given
+    ``landmarks`` are kept and returned as they are if they already cover ``x``, which is what
+    makes appending inside the known region cheap.
+    """
+    if landmarks is None: chosen, x_left = _take(x, [0]), x
+    else: chosen, x_left = landmarks, x
+    nearest = nearest_landmark_distance(x_left, chosen, distance)
+    added = []
+    for i in range(len(x)):
+        if nearest[i] <= spacing: continue
+        added.append(i)
+        nearest = np.minimum(nearest, _distances(x, _take(x, [i]), distance)[:, 0])
+    if not added: return chosen
+    new = _take(x, added)
+    return chosen + new if isinstance(x, list) else np.vstack([chosen, new])

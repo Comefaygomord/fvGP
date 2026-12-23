@@ -141,6 +141,11 @@ class GP:
         the indices reserved for the kernel (disjoint from mean and noise indices).
         With ``multi_task_mode='kronecker'`` the kernel receives the inputs only and returns a list of
         factors instead, and so does its gradient; see ``multi_task_mode``.
+        A dense kernel that is the sum of a sparse and a low-rank part, K = S + U U^T, can be
+        passed as an object that returns S when called and has the methods
+        ``low_rank_factor(x, hyperparameters)`` for U and ``full(x1, x2, hyperparameters)`` for
+        the kernel itself, such as :py:class:`fvgp.sle.SLEKernel`; S is then all that gp2Scale
+        distributes, and ``K`` returns S.
     kernel_function_grad : Callable, optional
         A function that calculates the derivative of the ``kernel_function`` with respect to the hyperparameters.
         If provided, it will be used for local training (optimization) and can speed up the calculations.
@@ -999,7 +1004,9 @@ class GP:
         self.data.update(x_new, y_new, noise_variances_new, append=append)
 
         # update prior
-        if append: self.prior.augment_state_data()
+        if append:
+            # a kernel that follows the data (e.g. new landmarks) changes the old block of K as well
+            if not self.prior.augment_state_data(): rank_n_update = False
         else:self.prior.update_state_data()
 
         # update likelihood

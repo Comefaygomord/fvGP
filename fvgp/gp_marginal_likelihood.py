@@ -41,6 +41,10 @@ class GPMarginalLikelihood:
         return self.prior.K
 
     @property
+    def split(self):
+        return self.prior.split
+
+    @property
     def m(self):
         return self.prior.m
 
@@ -94,6 +98,9 @@ class GPMarginalLikelihood:
     ##################################################################
     def compute_prior_covariance_matrix(self, x_data, hyperparameters):
         return self.prior.compute_prior_covariance_matrix(x_data, hyperparameters)
+
+    def compute_low_rank_factor(self, x_data, hyperparameters):
+        return self.prior.compute_low_rank_factor(x_data, hyperparameters)
 
     def compute_mean(self, x_data, hyperparameters):
         return self.prior.compute_mean(x_data, hyperparameters)
@@ -162,10 +169,10 @@ class GPMarginalLikelihood:
         self._update_warm_start(KVinvY)
         return KVinvY
 
-    def compute_new_KVlogdet_KVinvY(self, K, V, m):
+    def compute_new_KVlogdet_KVinvY(self, K, V, m, U=None):
         y_mean_shape = (self.y_data.shape[0], self.y_data.shape[1])
         x0 = self._iterative_initial_guess(y_mean_shape)
-        KVinvY, KVlogdet = self.kv.compute_new_KVlogdet_KVinvY(K, V, m, x0=x0)
+        KVinvY, KVlogdet = self.kv.compute_new_KVlogdet_KVinvY(K, V, m, x0=x0, U=U)
         self._update_warm_start(KVinvY)
         return KVinvY, KVlogdet
 
@@ -198,7 +205,8 @@ class GPMarginalLikelihood:
             m = self.compute_mean(self.x_data, hyperparameters)
             logger.debug("   Prior mean computed after {} seconds.", time.time() - st)
             try:
-                KVinvY, KVlogdet = self.compute_new_KVlogdet_KVinvY(K, V, m)
+                U = self.compute_low_rank_factor(self.x_data, hyperparameters)
+                KVinvY, KVlogdet = self.compute_new_KVlogdet_KVinvY(K, V, m, U=U)
             except Exception as e:
                 raise Exception(
                     f"Linear algebra failed for hyperparameters {hyperparameters}: {e}") from e
@@ -276,6 +284,7 @@ class GPMarginalLikelihood:
         """
         if self.kronecker: return self._kronecker_neg_log_likelihood_gradient(hyperparameters)
         if self.gp2Scale: raise Exception("Can't compute neg_log_likelihood_gradient for gp2Scale")
+        if self.split: return self._split_neg_log_likelihood_gradient(hyperparameters, component)
         dK_dH = None
         # "low_rank": every solve below goes through the Woodbury factorization, O(N^2 r) per
         # hyperparameter instead of the O(N^3) dense solve, and K + V is never formed
@@ -359,6 +368,27 @@ class GPMarginalLikelihood:
             else:
                 dL_dH[i] = 0.0
         return dL_dH + dL_dHm
+
+    def _split_neg_log_likelihood_gradient(self, hyperparameters, component):
+        """Central differences of the likelihood itself, for a split kernel K = S + U U^T.
+
+        Two likelihood evaluations per hyperparameter, each with the sparse solver, instead of
+        a dense dK/dh. Only for the exact modes: a stochastic log-determinant has no usable
+        differences.
+        """
+        if component is not None: raise NotImplementedError("component is not supported for a split kernel.")
+        hyperparameters = np.array(self.hyperparameters if hyperparameters is None else hyperparameters, dtype=float)
+        gradient = np.empty(len(hyperparameters))
+        for i, h in enumerate(hyperparameters):
+            step = 1e-5 * max(abs(h), 1e-3)
+            up, down = hyperparameters.copy(), hyperparameters.copy()
+            up[i], down[i] = h + step, h - step
+            gradient[i] = (self.neg_log_likelihood(up) - self.neg_log_likelihood(down)) / (up[i] - down[i])
+            if self.log_likelihood_variance() is not None:
+                raise NotImplementedError(
+                    "The gradient for a split kernel needs an exact log-determinant: use linalg_mode "
+                    "'sparseLU' or 'Chol', or train with 'mcmc' or 'bo'.")
+        return gradient
 
     def _kronecker_neg_log_likelihood_gradient(self, hyperparameters):
         """The gradient for GP(multi_task_mode='kronecker'), without ever forming K or dK/dh.
