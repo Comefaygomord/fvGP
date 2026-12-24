@@ -137,6 +137,21 @@ class DenseFactor:
         return _device_inverse(self.factor, self.engine, self.args)
 
 
+def _invert_lower(L, W, a, b, engine, xp, new):
+    """W[a:b, a:b] = L[a:b, a:b]^-1 by halves.
+
+    Not a function inside :py:func:`_device_inverse`: one that calls itself refers to itself, and that
+    cycle kept L and W on the GPU after every gradient, until Python's garbage collector ran.
+    """
+    if b - a <= _DEVICE_BLOCK:
+        W[a:b, a:b] = _device_triangular_solve(L[a:b, a:b], xp.eye(b - a, **new), engine)
+        return
+    m = (a + b) // 2
+    _invert_lower(L, W, a, m, engine, xp, new)
+    _invert_lower(L, W, m, b, engine, xp, new)
+    W[m:b, a:m] = -(W[m:b, m:b] @ (L[m:b, a:m] @ W[a:m, a:m]))
+
+
 def _device_inverse(L, engine, args):
     """(L L^T)^-1 on the GPU, in the memory of one matrix besides L.
 
@@ -148,17 +163,7 @@ def _device_inverse(L, engine, args):
     xp, new = _array_module(engine, args)
     n = len(L)
     W = xp.zeros((n, n), **new)
-
-    def invert(a, b):
-        if b - a <= _DEVICE_BLOCK:
-            W[a:b, a:b] = _device_triangular_solve(L[a:b, a:b], xp.eye(b - a, **new), engine)
-            return
-        m = (a + b) // 2
-        invert(a, m)
-        invert(m, b)
-        W[m:b, a:m] = -(W[m:b, m:b] @ (L[m:b, a:m] @ W[a:m, a:m]))
-
-    invert(0, n)
+    _invert_lower(L, W, 0, n, engine, xp, new)
     for a in range(0, n, _DEVICE_BLOCK):
         b = min(a + _DEVICE_BLOCK, n)
         row = W[a:, a:b].T @ W[a:, :b]
@@ -236,7 +241,8 @@ class LikelihoodDerivative:
             self.G = inverse
         else:
             B = _to_device(np.array(B, dtype=float), engine, args)
-            inverse -= B @ B.T / B.shape[1]
+            for a in range(0, len(B), _DEVICE_BLOCK):   # B B^T at once would be a second matrix, or two
+                inverse[a:a + _DEVICE_BLOCK] -= B[a:a + _DEVICE_BLOCK] @ B.T / B.shape[1]
             self.G = inverse
 
     def default_kernel_gradient(self, x, hyperparameters):

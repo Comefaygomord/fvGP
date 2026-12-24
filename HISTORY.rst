@@ -9,6 +9,9 @@ Unreleased
 Changes
 ~~~~~~~
 
+* **Training on the GPU no longer runs out of memory at 10000 points.** The matrices of a likelihood gradient
+  are freed right after it, instead of whenever Python's garbage collector runs.
+
 * **The noise is learned by default.** A ``GP`` that gets neither ``noise_variances`` nor a noise function,
   mean function or ``init_hyperparameters``, and uses a kernel of fvGP's choice, has one more
   hyperparameter, the last one: the noise variance of all points. Before, it was fixed at
