@@ -5456,8 +5456,9 @@ def test_default_trainer_is_local_with_restarts(monkeypatch):
     gp.set_hyperparameters(first)
     trained = gp.train(hyperparameter_bounds=bounds, accept_only_if_improved=False)
     assert gp.mcmc_info is None                       # it was not the MCMC
-    assert len(starts) == 5 and np.array_equal(starts[0], first)
-    # the best of the five runs is kept
+    # five starts, then the final run from the best result, on the logarithm of the first two
+    assert len(starts) == 6 and np.array_equal(starts[0], first)
+    # the best result is kept
     assert -gp.log_likelihood() == pytest.approx(min(results), rel=1e-6)
     assert np.all(trained >= bounds[:, 0]) and np.all(trained <= bounds[:, 1])
     # random starts are log-uniform where the bounds span a decade: on [0.01, 10] that puts
@@ -5465,14 +5466,14 @@ def test_default_trainer_is_local_with_restarts(monkeypatch):
     starts.clear()
     np.random.seed(0)
     gp.train(hyperparameter_bounds=bounds, n_restarts=41, accept_only_if_improved=False)
-    extra = np.array(starts[1:])
+    extra = np.array(starts[1:-1])
     assert np.mean(extra[:, :2] < 0.1) > 0.25
     assert np.all((extra[:, 2] >= 0.3) & (extra[:, 2] <= 0.9))   # [0.3, 0.9]: uniform
-    # n_restarts=1: a single run from the starting point
+    # n_restarts=1: one run from the starting point, and the final one
     starts.clear()
     gp.set_hyperparameters(first)
     gp.train(hyperparameter_bounds=bounds, n_restarts=1)
-    assert len(starts) == 1 and np.array_equal(starts[0], first)
+    assert len(starts) == 2 and np.array_equal(starts[0], first)
 
 
 def test_default_trainer_is_local_except_under_gp2Scale(monkeypatch):
