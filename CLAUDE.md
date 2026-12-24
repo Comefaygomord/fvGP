@@ -193,6 +193,8 @@ For kernels that are dense only through a low-rank far field. The kernel is an *
 - **gp2Scale picks MINRES by itself; pass `linalg_mode="sparseLU"`** where its fill-in fits. The default MINRES tolerance leaves ~1e-3 errors in the posterior mean.
 - **`for_data(x)`** lets a kernel follow the data (`landmarks="all"`/`"cover"`): it returns another object when it changed, `augment_state_data` then returns False and everything is recomputed. The user's object is never mutated.
 - **`neighbors=k`** makes landmark l's radius r·s_l (s_l: distance to its k-th nearest data point), so r is a dimensionless factor and `for_data` recomputes the s_l on every append. `SLEKernel(neighbors=10)` with every point a landmark is the recommended setting: dev/sle_landmarks.md.
+- **`kernel_function` also takes names**, resolved by `GP._choose_kernel` before `GPdata` exists: `"auto"` (= None), `"matern"`, `"sle"`. Auto switches to SLE above `sle.AUTO_MIN_POINTS` (10000) in up to `sle.AUTO_MAX_DIM` (3) dimensions, only when nothing else is customized, and only at construction. The limit is CPU time, not accuracy (dev/sle_crossover.md); a faster dense path (GPU) should move it.
+- **`sparseLU` factors are not pickled** (SuperLU objects cannot be); `GPkv._LU()` factors again on first use.
 - `exponential_mixture` is a trapezoidal rule on the Gamma-mixture form of the Matérn kernel, valid from w = 0 on, so fixed landmarks need no lower bound on q (Lemma 1 of the plan).
 
 ### Multi-task modes (`GP(..., multi_task_mode=...)`)

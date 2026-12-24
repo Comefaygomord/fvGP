@@ -12,6 +12,7 @@ from .gp_training import GPtraining
 from .gp_posterior import GPposterior
 from .gp_kv import GPkv, sequential_linalg_state
 from .kernels import CoregionalizationKernel, COREGIONALIZATION_MAX_OUTPUTS
+from . import sle
 import importlib
 warnings.simplefilter("once", UserWarning)
 
@@ -114,8 +115,18 @@ class GP:
         will be particularly important. In that case, the default Wendland kernel will be computed on
         the cpu or the gpu which will significantly change the compute time depending on the compute
         architecture.
-    kernel_function : Callable, optional
-        A symmetric positive definite covariance function (a kernel)
+    kernel_function : Callable or str, optional
+        ``"auto"`` (the default, same as None), ``"matern"``, ``"sle"``, or a callable.
+        ``"auto"`` is the kernel described below, except for more than 10000 points in up to 3
+        dimensions, where the dense covariance becomes slow: then it is ``"sle"``, with a warning.
+        That happens only if ``init_hyperparameters``, ``linalg_mode``, gp2Scale, a GPU and a non-default
+        multi-task mode are not used, and it is decided once, at construction.
+        ``args["sle_auto_min_points"]`` changes the number of points (``np.inf``: never).
+        ``"matern"`` never switches. ``"sle"`` is :py:class:`fvgp.sle.SLEKernel` with ``neighbors=10`` and
+        ``linalg_mode="sparseLU"``, whatever the number of points: faster on large data, but less
+        accurate than the Matern kernel on smooth functions. Its hyperparameters are
+        ``[signal variance, length scale, beta, radius factor]``.
+        A callable is a symmetric positive definite covariance function (a kernel)
         that calculates the covariance between
         data points. It is a function of the form k(x1,x2,hyperparameters, [args]).
         ``args`` is optional and is used to make :py:attr:`fvgp.GP.args` available.
@@ -655,7 +666,8 @@ class GP:
         assert init_hyperparameters is None or isinstance(init_hyperparameters,
                                                           np.ndarray), "wrong init_hyperparameters"
         assert isinstance(compute_device, str), "wrong format in compute_device"
-        assert callable(kernel_function) or kernel_function is None, "wrong format in kernel_function"
+        assert callable(kernel_function) or kernel_function in (None, "auto", "matern", "sle"), \
+            "wrong format in kernel_function"
         assert callable(kernel_function_grad) or kernel_function_grad is None, "wrong format in kernel_function_grad"
         assert callable(noise_function) or noise_function is None, "wrong format in noise_function"
         assert callable(noise_function_grad) or noise_function_grad is None, "wrong format in noise_function"
@@ -665,6 +677,10 @@ class GP:
         assert len(x_data) == len(y_data), "x_data and y_data do not have the same lengths."
 
         if args is None: args = {}
+        kernel_function, init_hyperparameters, linalg_mode = self._choose_kernel(
+            kernel_function, x_data, y_data, init_hyperparameters, linalg_mode, args, gp2Scale=gp2Scale,
+            compute_device=compute_device, multi_task_mode=multi_task_mode,
+            other_callables=any(f is not None for f in (kernel_function_grad, noise_function, prior_mean_function)))
         # one output is a single-task GP, whatever the mode (GPdata resolves it the same way)
         if multi_task_mode == "kronecker" and np.ndim(y_data) == 2 and y_data.shape[1] > 1:
             if gp2Scale:
@@ -806,6 +822,34 @@ class GP:
         # Entry is removed automatically when self is garbage-collected.
         if gp2Scale and dask_client is not None:
             _GP_INSTANCES_PER_CLIENT[dask_client.id] = self
+
+    @staticmethod
+    def _choose_kernel(kernel, x, y, hyperparameters, linalg_mode, args, *, gp2Scale, compute_device,
+                       multi_task_mode, other_callables):
+        """Turn the names "auto", "matern" and "sle" into (kernel callable or None, hyperparameters, linalg_mode)."""
+        if callable(kernel): return kernel, hyperparameters, linalg_mode
+        product = multi_task_mode != "independent" and np.ndim(y) == 2 and np.shape(y)[1] > 1
+        euclidean = isinstance(x, np.ndarray)
+        if kernel == "matern" and gp2Scale:
+            raise ValueError("kernel_function='matern' is dense and cannot be used with gp2Scale=True.")
+        if kernel == "sle" and (product or not euclidean):
+            raise ValueError("kernel_function='sle' needs an array of inputs and a single-task or 'independent' "
+                             "multi-task GP. For other inputs pass fvgp.sle.SLEKernel(distance=...).")
+        if kernel in (None, "auto"):
+            free = hyperparameters is None and linalg_mode is None and not other_callables and not gp2Scale and \
+                compute_device == "cpu" and not product and euclidean
+            if not free or np.ndim(x) != 2 or np.shape(x)[1] > sle.AUTO_MAX_DIM or \
+                    len(x) <= args.get("sle_auto_min_points", sle.AUTO_MIN_POINTS):
+                return None, hyperparameters, linalg_mode
+            warnings.warn(f"{len(x)} data points: the GP uses the sparse SLE kernel instead of the dense Matern "
+                          "kernel. It is faster but can be less accurate, above all for smooth functions, where a "
+                          "Matern GP on a few thousand of the points may do better. kernel_function='matern' keeps "
+                          "the Matern kernel, args={'sle_auto_min_points': n} moves the switch.")
+        elif kernel == "matern": return None, hyperparameters, linalg_mode
+        kernel = sle.SLEKernel(neighbors=10)
+        if hyperparameters is None:
+            hyperparameters = np.exp(np.mean(np.log(kernel.hyperparameter_bounds(x, y, sle.PER_ROW)), axis=1))
+        return kernel, hyperparameters, "sparseLU" if linalg_mode is None else linalg_mode
 
     #########PROPERTIES#########################################
     @property
@@ -1039,6 +1083,9 @@ class GP:
         if isinstance(kernel, CoregionalizationKernel) and \
                 len(self.hyperparameters) == kernel.n_hyperparameters(self.input_set_dim):
             return kernel.default_bounds(self.x_data, self.y_data)
+        if isinstance(kernel, sle.SLEKernel) and \
+                len(self.hyperparameters) == kernel.n_hyperparameters(self.input_set_dim):
+            return kernel.hyperparameter_bounds(self.x_data, self.y_data, sle.PER_ROW)
         if len(self.hyperparameters) != self.index_set_dim + 1:
             raise Exception("Please provide custom hyperparameter_bounds when kernel, mean or noise"
                             " functions are customized")

@@ -866,7 +866,7 @@ class GPkv:
         elif self.mode == "sparseMINRES":
             return calculate_sparse_minres(self.KV, b, x0=x0, args=self.args)
         elif self.mode == "sparseLU":
-            return calculate_LU_solve(self.LU_factor, b, args=self.args)
+            return calculate_LU_solve(self._LU(), b, args=self.args)
         elif self.mode == "sparseMINRESpre":
             M = self._get_or_refresh_preconditioner(self.KV)
             return calculate_sparse_minres(self.KV, b, M=M, x0=x0, args=self.args)
@@ -889,13 +889,20 @@ class GPkv:
         correction = 0.0 if self.split_factor is None else self.split_factor.logdet_correction()
         return self._logdet_KV() + correction
 
+    def _LU(self):
+        """The factorization of ``sparseLU`` mode, redone after unpickling or copying."""
+        if self.LU_factor is None:
+            KV = sparse.csr_matrix(self.addKV(self.K, self.V))
+            self.LU_factor = calculate_sparse_LU_factor(KV, args=self.args)
+        return self.LU_factor
+
     def _logdet_KV(self):
         """The log-determinant of the matrix the mode factored: K + V, or S + V for a split kernel."""
         if self.mode == "kronecker": return self.kronecker_factor.logdet()
         if self.mode == "low_rank": return self.low_rank_factor.logdet()
         if self.mode == "Chol": return calculate_Chol_logdet(self.Chol_factor, compute_device=self.compute_device, args=self.args)
         elif self.mode == "CholInv": return calculate_Chol_logdet(self.Chol_factor, compute_device=self.compute_device, args=self.args)
-        elif self.mode == "sparseLU": return calculate_LU_logdet(self.LU_factor, args=self.args)
+        elif self.mode == "sparseLU": return calculate_LU_logdet(self._LU(), args=self.args)
         elif self.mode == "Inv": return calculate_logdet(self.KV, args=self.args)
         elif self.mode == "sparseCG": return self._random_logdet(self.KV)
         elif self.mode == "sparseMINRES": return self._random_logdet(self.KV)
@@ -915,7 +922,8 @@ class GPkv:
             KVinv=self.KVinv,
             KV=self.KV,
             Chol_factor=self.Chol_factor,
-            LU_factor=self.LU_factor,
+            # SuperLU objects can be neither pickled nor copied; _LU() factors again when it is needed
+            LU_factor=None,
             KVinvY=self.KVinvY,
             cached_solve=self.cached_solve,
             cached_precond=self.cached_precond,
