@@ -6,6 +6,7 @@ import scipy.sparse as sparse
 from loguru import logger
 from scipy.sparse import issparse
 
+from .distributed_solver import DISTRIBUTED_MODE, DistributedMatrix
 from .gp_lin_alg import *
 
 
@@ -148,10 +149,12 @@ class GPkv:
         # split kernels, K = S + U U^T: the SparsePlusLowRank of the current state, around the
         # factorization of S + V that the mode keeps
         self.split_factor = None
+        # linalg_mode "distributedCG": log|K + V| from the solve of the last state update
+        self.distributed_logdet = None
         self.allowed_modes = ["Chol", "CholInv", "Inv", "sparseMINRES", "sparseCG",
                               "sparseLU", "sparseMINRESpre", "sparseCGpre", "low_rank_<r>",
                               "sparseMINRESpre_<type>", "sparseCGpre_<type>",
-                              "sparseSolve", "a set of callables"]
+                              "sparseSolve", DISTRIBUTED_MODE, "a set of callables"]
         K, V, m = self._get_KVm()
 
         # set by GP(multi_task_mode='kronecker'), never by linalg_mode: K is then a list of factors
@@ -256,6 +259,7 @@ class GPkv:
         """
         if KV is None:
             return None
+        if isinstance(KV, DistributedMatrix): return KV.fingerprint()
         try:
             if issparse(KV):
                 data = KV.data
@@ -548,13 +552,19 @@ class GPkv:
         if self.U is not None:
             # one pass over the columns [y - m, U]; the old KVinvY solves another system, no x0
             U = self._compressed(self.U, V)
-            X = self._solve_KV(np.hstack([y_mean, U]))
+            X = self._solve_state(np.hstack([y_mean, U]))
             self.split_factor = SparsePlusLowRank(U, X[:, y_mean.shape[1]:])
             self.KVinvY = self.split_factor.correct(X[:, :y_mean.shape[1]])
         else:
             x0 = self.KVinvY if rank_n_update else None
-            self.KVinvY = self.solve(y_mean, x0=x0).reshape(y_mean.shape)
+            self.KVinvY = self._solve_state(y_mean, x0=x0).reshape(y_mean.shape)
         self.logdet_KV = self.logdet()
+
+    def _solve_state(self, b, x0=None):
+        """The solve of a state update. "distributedCG" gets the log-determinant from it as well."""
+        if self.mode != DISTRIBUTED_MODE: return self._solve_KV(b, x0=x0)
+        X, self.distributed_logdet = self._distributed_solve_and_logdet(self.KV, b, x0=x0)
+        return X
 
     def _compressed(self, U, V):
         return compress_low_rank_factor(U, V, args=self.args)
@@ -590,6 +600,8 @@ class GPkv:
             self._get_or_refresh_preconditioner(KV, force_refresh=True)
         elif self.mode == "sparseSolve":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
+            self.KV = KV
+        elif self.mode == DISTRIBUTED_MODE:
             self.KV = KV
         elif callable(self.mode[0]):
             self.custom_obj = self.mode[0](KV)
@@ -638,6 +650,8 @@ class GPkv:
             self._get_or_refresh_preconditioner(KV)
         elif self.mode == "sparseSolve":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
+            self.KV = KV
+        elif self.mode == DISTRIBUTED_MODE:
             self.KV = KV
         elif callable(self.mode[0]):
             self.custom_obj = self.mode[0](KV)
@@ -705,6 +719,8 @@ class GPkv:
         elif mode == "sparseSolve":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
             KVinvY = calculate_sparse_solve(KV, y_mean, args=self.args)
+        elif mode == DISTRIBUTED_MODE:
+            KVinvY = KV.solve(y_mean, x0=x0, args=self.args)
         elif callable(mode[0]) and callable(mode[1]):
             factor = mode[0](KV)
             KVinvY = mode[1](factor, y_mean)
@@ -761,6 +777,12 @@ class GPkv:
         self.last_logdet_variance = info.get("variance", None)
         self.last_logdet_info = info
         return logdet
+
+    def _distributed_solve_and_logdet(self, KV, b, x0=None):
+        """KV^-1 b and log|KV| from one run on the workers, with the estimate's variance recorded."""
+        X, logdet, self.last_logdet_info = KV.solve_and_logdet(b, x0=x0, args=self.args)
+        self.last_logdet_variance = self.last_logdet_info["variance"]
+        return X, logdet
 
     def compute_new_KVlogdet_KVinvY(self, K, V, m, x0=None, U=None):
         """
@@ -822,6 +844,8 @@ class GPkv:
             if not issparse(KV): KV = sparse.csr_matrix(KV)
             KVinvY = calculate_sparse_solve(KV, y_mean, args=self.args)
             KVlogdet = self._random_logdet(KV)
+        elif mode == DISTRIBUTED_MODE:
+            KVinvY, KVlogdet = self._distributed_solve_and_logdet(KV, y_mean, x0)
         elif callable(mode[0]) and callable(mode[1]) and callable(mode[2]):
             factor = mode[0](KV)
             KVinvY = mode[1](factor, y_mean)
@@ -838,6 +862,7 @@ class GPkv:
 
     @staticmethod
     def addKV(K, V):
+        if isinstance(K, DistributedMatrix): return K.add_diagonal(V)
         assert np.ndim(K) == 2, "K must be a 2-d matrix"
         assert K.shape[0] == K.shape[1], "K must be square"
 
@@ -906,6 +931,8 @@ class GPkv:
             return calculate_sparse_conj_grad(self.KV, b, M=M, x0=x0, args=self.args)
         elif self.mode == "sparseSolve":
             return calculate_sparse_solve(self.KV, b, args=self.args)
+        elif self.mode == DISTRIBUTED_MODE:
+            return self.KV.solve(b, x0=x0, args=self.args)
         elif callable(self.mode[1]):
             return self.mode[1](self.custom_obj, b)
         else:
@@ -931,6 +958,7 @@ class GPkv:
         elif self.mode == "sparseMINRESpre": return self._random_logdet(self.KV)
         elif self.mode == "sparseCGpre": return self._random_logdet(self.KV)
         elif self.mode == "sparseSolve": return self._random_logdet(self.KV)
+        elif self.mode == DISTRIBUTED_MODE: return self.distributed_logdet
         elif callable(self.mode[2]): return self.mode[2](self.custom_obj)
         else: raise Exception(f"No Mode. Choose from: {self.allowed_modes}")
 
@@ -962,6 +990,7 @@ class GPkv:
             low_rank_factor=self.low_rank_factor,
             kronecker_factor=self.kronecker_factor,
             split_factor=self.split_factor,
+            distributed_logdet=self.distributed_logdet,
             custom_obj=self.custom_obj,
             allowed_modes=self.allowed_modes,
             last_logdet_variance=self.last_logdet_variance,
@@ -987,6 +1016,7 @@ class GPkv:
             ("low_rank_factor", None),
             ("kronecker_factor", None),
             ("split_factor", None),
+            ("distributed_logdet", None),
             ("Preconditioner_fingerprint", None),
             ("Warm_start_fingerprint", None),
             ("Settled_steps", 0),

@@ -162,7 +162,7 @@ class GPposterior:
         for is being thrown away here.
         """
         if self.U is not None: return self._dense(self.K) + self.U @ self.U.T
-        if not issparse(self.K): return self.K
+        if isinstance(self.K, np.ndarray): return self.K
         warnings.warn(
             "This method assembles a joint covariance over data and prediction points, "
             "which is dense in the number of data points. Under gp2Scale that discards "

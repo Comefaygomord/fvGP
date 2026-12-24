@@ -13,7 +13,8 @@ class GPdata:
                  gp2Scale=False,
                  compute_device="cpu",
                  dask_client=None,
-                 multi_task_mode="independent"):
+                 multi_task_mode="independent",
+                 distributed_solve=False):
 
         if multi_task_mode not in MULTI_TASK_MODES:
             raise ValueError(f"multi_task_mode must be 'independent', 'cartesian' or 'kronecker', "
@@ -66,11 +67,14 @@ class GPdata:
         self.args = args
         self.gradient_per_direction = gradient_per_direction
         self.gp2Scale = gp2Scale
+        # linalg_mode="distributedCG": K stays on the workers
+        self.distributed_solve = distributed_solve
         self.compute_device = compute_device
         self.dask_client = dask_client
         self.compute_workers = []
         if gp2Scale and dask_client is not None:
-            self.compute_workers = list(dask_client.scheduler_info()["workers"].keys())
+            # not scheduler_info(), which lists only 5 workers in some versions of dask
+            self.compute_workers = list(dask_client.nthreads())
 
     def _check_noise_variances(self, noise_variances, y_data):
         """Measured noise is one variance per observation: (N, Ni), like y_data, in the Cartesian
@@ -202,6 +206,7 @@ class GPdata:
             args=self.args,
             gradient_per_direction=self.gradient_per_direction,
             gp2Scale=self.gp2Scale,
+            distributed_solve=self.distributed_solve,
             compute_device=self.compute_device,
             dask_client=None,
             compute_workers=self.compute_workers,
@@ -218,6 +223,7 @@ class GPdata:
         self.__dict__.update(state)
         if "kronecker" not in self.__dict__: self.kronecker = False
         if "multi_task" not in self.__dict__: self.multi_task = "kronecker" if self.kronecker else None
+        if "distributed_solve" not in self.__dict__: self.distributed_solve = False
         if "output_num" not in self.__dict__:
             self.output_num = len(self.x_out) if self.x_out is not None else self.y_data.shape[1]
 
