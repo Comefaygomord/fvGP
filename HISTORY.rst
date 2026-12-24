@@ -13,6 +13,13 @@ Changes
   scikit-learn, GPyTorch, BoTorch, GPBoost and Optuna over dimensions and sizes, for regression,
   optimization and mapping. See ``benchmarks/README.md``.
 
+* **Longer length scales by default in 8 and more dimensions.** From 10 points per dimension on, the default
+  bounds end at 100 instead of 10 times the range of each input, so that training can turn off inputs that do
+  not matter. Results of such GPs trained without ``hyperparameter_bounds`` change. gp2Scale keeps its bounds.
+
+* **Training on the GPU no longer runs out of memory at 10000 points.** The matrices of a likelihood gradient
+  are freed right after it, instead of whenever Python's garbage collector runs.
+
 * **The noise is learned by default.** A ``GP`` that gets neither ``noise_variances`` nor a noise function,
   mean function or ``init_hyperparameters``, and uses a kernel of fvGP's choice, has one more
   hyperparameter, the last one: the noise variance of all points. Before, it was fixed at
