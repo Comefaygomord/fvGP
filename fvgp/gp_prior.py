@@ -1,6 +1,7 @@
 import numpy as np
 import inspect
 import warnings
+from .gp_lin_alg import copy_rows
 from .kernels import *
 from .gp2Scale_covariance import (distributed_covariance, stack_augmented_covariance,
                                   should_distribute, _as_csr)
@@ -463,10 +464,10 @@ class GPprior:
         else:
             k = self._kernel_block(x_old, x_new, hyperparameters)
             kk = self._kernel_block(x_new, x_new, hyperparameters)
-            K = np.block([
-                [self.K, k],
-                [k.T, kk]
-            ])
+            n = len(self.K)
+            K = np.empty((n + len(kk), n + len(kk)))
+            copy_rows(K[:n, :n], self.K)
+            K[:n, n:], K[n:, :n], K[n:, n:] = k, k.T, kk
         return K
 
     def _update_mean(self, x_new, hyperparameters):

@@ -123,7 +123,8 @@ class SLEKernel:
     def __call__(self, x1, x2, hyperparameters):
         """S(x1, x2), a sparse matrix: nonzero only where two points share a landmark."""
         sigma2, length = hyperparameters[0], hyperparameters[1]
-        (phi1, q1), (phi2, q2) = self._embed(x1, hyperparameters), self._embed(x2, hyperparameters)
+        (phi1, q1) = embedded = self._embed(x1, hyperparameters)
+        (phi2, q2) = embedded if x2 is x1 else self._embed(x2, hyperparameters)
         G = (phi1 @ phi2.T).tocoo()
         far = (q1[G.row] + q2[G.col]) / length ** 2
         near = _near(far, 2.0 * G.data / length ** 2)
@@ -137,7 +138,8 @@ class SLEKernel:
 
     def full(self, x1, x2, hyperparameters):
         """The kernel itself, dense."""
-        (phi1, q1), (phi2, q2) = self._embed(x1, hyperparameters), self._embed(x2, hyperparameters)
+        (phi1, q1) = embedded = self._embed(x1, hyperparameters)
+        (phi2, q2) = embedded if x2 is x1 else self._embed(x2, hyperparameters)
         far = (q1[:, None] + q2[None, :]) / hyperparameters[1] ** 2
         w = _near(far, 2.0 * (phi1 @ phi2.T).toarray() / hyperparameters[1] ** 2)
         return hyperparameters[0] * _kappa(w, self.nu)
@@ -180,12 +182,12 @@ class SLEKernel:
         """
         kernel = self.for_data(x)
         variance = float(np.var(y)) or 1.0
-        nearest = nearest_landmark_distance(x, kernel.landmarks, self.distance, exclude_self=self.rule == "all")
         # from one landmark, the triangle inequality gives half the largest distance at least
         largest = float(np.max(_distances(x, kernel.landmarks[:1], self.distance)))
         if kernel.scales is not None:
             nearest = kernel._nearest_in_scales(x)
             largest /= float(np.min(kernel.scales))
+        else: nearest = nearest_landmark_distance(x, kernel.landmarks, self.distance, exclude_self=self.rule == "all")
         lower = max(1.05 * float(np.max(nearest)), 1e-3 * largest)
         radius = [lower, max(2.0 * largest, 2.0 * lower)]
         if per_row is not None:
@@ -198,20 +200,67 @@ class SLEKernel:
         """The largest radius in [low, high] with about ``per_row`` nonzeros per row of S."""
         probe = _take(x, range(0, len(x), max(1, len(x) // 300)))
         shape = np.ones(self.n_hyperparameters(np.shape(x)[1]) if self.ard else 4)
+
+        def exceeds(radius):
+            shape[3:] = radius
+            return self(probe, x, shape).nnz > per_row * len(probe)
+
+        # The nonzeros grow with the radius, so once one radius is too large every larger one is. It is
+        # approached from below: S at the upper end of the range would be a full matrix.
+        fits, too_large = 0.0, low
+        while too_large < high and not exceeds(too_large): fits, too_large = too_large, 2.0 * too_large
         for _ in range(25):
             middle = np.sqrt(low * high)
-            shape[3:] = middle
-            if self(probe, x, shape).nnz > per_row * len(probe): high = middle
+            if middle >= too_large or (middle > fits and exceeds(middle)): high = middle
             else: low = middle
         return low
+
+    def _scale_groups(self):
+        """The landmarks in groups whose scales s_l differ by less than a factor sqrt(2), as index arrays."""
+        group = np.floor(2.0 * np.log2(self.scales)).astype(int)
+        order = np.argsort(group, kind="stable")
+        return np.split(order, np.flatnonzero(np.diff(group[order])) + 1)
 
     def _nearest_in_scales(self, x):
         """min over the landmarks of distance / s_l, for every point, in chunks of 1000 points. The
         landmark a point itself is does not count for ``"all"``."""
         k = 1 if self.rule == "all" and len(self.landmarks) > 1 else 0
+        if self.distance is None: return self._nearest_by_trees(x, k)
         return np.concatenate([
             np.partition(_distances(x[i:i + 1000], self.landmarks, self.distance) / self.scales, k, axis=1)[:, k]
             for i in range(0, len(x), 1000)])
+
+    def _nearest_by_trees(self, x, k):
+        """:py:meth:`_nearest_in_scales` for Euclidean distances: the (k+1)-th smallest distance / s_l, exact.
+
+        One k-d tree per group of similar scales. The n nearest landmarks of a group settle it for a
+        point if the n-th distance over the largest scale of the group is not below the answer, because
+        every other landmark is farther; where it is, more neighbors are looked at.
+        """
+        x, landmarks, groups = np.asarray(x), np.asarray(self.landmarks), self._scale_groups()
+        trees = [cKDTree(landmarks[group]) for group in groups]
+        smallest = np.full((len(x), len(groups), k + 1), np.inf)       # the k + 1 smallest ratios of each group
+        beyond = np.full((len(x), len(groups)), np.inf)                # no ratio not looked at is smaller
+
+        def look(g, points, n):
+            group, n = groups[g], min(n, len(groups[g]))
+            d, neighbor = trees[g].query(x[points], k=np.arange(1, n + 1), workers=-1)
+            ratio = np.sort(d / self.scales[group][neighbor], axis=1)[:, :k + 1]
+            smallest[points, g, :ratio.shape[1]] = ratio
+            beyond[points, g] = np.inf if n == len(group) else d[:, -1] / np.max(self.scales[group])
+
+        def answer(): return np.partition(smallest.reshape(len(x), -1), k, axis=1)[:, k]
+
+        n = 8
+        for g in range(len(groups)): look(g, np.arange(len(x)), n)
+        while True:
+            nearest = answer()
+            unsettled = beyond < nearest[:, None]
+            if not np.any(unsettled): return nearest
+            n *= 4
+            for g in range(len(groups)):
+                points = np.flatnonzero(unsettled[:, g])
+                for i in range(0, len(points), 1000): look(g, points[i:i + 1000], n)
 
     # ---- embedding ---------------------------------------------------------------------
     def _embed(self, x, hyperparameters):
@@ -226,10 +275,14 @@ class SLEKernel:
         if self.distance is None and self.scales is not None:
             scale = np.asarray(hyperparameters[3:3 + np.shape(x)[1]]) if self.ard else radius
             points, centers = np.asarray(x) / scale, np.asarray(self.landmarks) / scale
-            near = cKDTree(points).query_ball_point(centers, self.scales)
-            j = np.repeat(np.arange(len(near)), [len(a) for a in near])
-            i = np.concatenate([np.asarray(a, dtype=int) for a in near])
-            u = np.sum((points[i] - centers[j]) ** 2, axis=1) / self.scales[j] ** 2
+            tree, found = cKDTree(points), []
+            for group in self._scale_groups():
+                pairs = tree.sparse_distance_matrix(cKDTree(centers[group]), np.max(self.scales[group]),
+                                                    output_type="ndarray")
+                j, v = group[pairs["j"]], pairs["v"]
+                keep = v < self.scales[j]
+                found.append((pairs["i"][keep], j[keep], (v[keep] / self.scales[j[keep]]) ** 2))
+            i, j, u = (np.concatenate(part) for part in zip(*found))
         elif self.distance is None:
             scale = np.asarray(hyperparameters[3:3 + np.shape(x)[1]]) if self.ard else radius
             pairs = cKDTree(np.asarray(x) / scale).sparse_distance_matrix(

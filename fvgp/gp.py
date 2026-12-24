@@ -23,6 +23,9 @@ warnings.simplefilter("once", UserWarning)
 # `_dec_ref` callbacks from the previous GP's scatter activity.
 _GP_INSTANCES_PER_CLIENT = weakref.WeakValueDictionary()
 
+# From this many points on, train() runs its restarts on a quarter of the data
+_SUBSET_MIN_POINTS = 1000
+
 # TODO: also search below "TODO" 
 
 class GP:
@@ -1130,6 +1133,7 @@ class GP:
               mcmc_seed=None,
               mcmc_log_scale="auto",
               n_restarts=5,
+              restart_on_subset=True,
               bo_args=None,
               local_optimizer="L-BFGS-B",
               global_optimizer="genetic",
@@ -1204,6 +1208,14 @@ class GP:
             single local run regularly stops on a poor plateau: on an 11-hyperparameter GP, 17
             of 20 runs from uniform random starts did, with test errors 6-10 times too large.
             ``n_restarts=1`` runs once from the starting point.
+        restart_on_subset : bool, optional
+            For ``method='local'`` with ``n_restarts > 1`` and at least 1000 points: run the restarts
+            on a random quarter of the data, 64 times cheaper per step for a dense GP, and then one
+            optimization on all the data, from the result or from the starting point, whichever is
+            more likely. That one uses 0.01 times the ``tolerance`` and, where the bounds are positive and
+            span a decade, logarithmic coordinates. Default True. False runs every restart on all the
+            data. Used only for synchronous training of the marginal likelihood with ``L-BFGS-B``,
+            without constraints, and not in Kronecker mode.
         tolerance : float, optional
             Used as termination criterion for local optimizers. Default = 0.0001.
         max_iter : int, optional
@@ -1481,12 +1493,23 @@ class GP:
         incumbent = self.hyperparameters.copy() if guarded else None
         ll_incumbent = self.log_likelihood() if guarded else None
 
+        on_subset = (method == "local" and restart_on_subset and n_restarts > 1 and not asynchronous and
+                     not user_provided_obj and local_optimizer == "L-BFGS-B" and not constraints and
+                     not self._kronecker and len(self.x_data) >= _SUBSET_MIN_POINTS)
+        local_log_scale = False
+
         if not asynchronous:
           # these ask for the gradient where they just asked for the likelihood
           sharing = self.marginal_likelihood.keep_last_evaluation() if method in ("local", "adam") \
               else contextlib.nullcontext()
           with sequential_linalg_state(self.args, method):
             with sharing:
+              if on_subset:
+                  start = self._optimum_on_subset(hyperparameter_bounds, init_hyperparameters, tolerance=tolerance,
+                                                  max_iter=max_iter, n_restarts=n_restarts, info=info)
+                  if start is not None:
+                      init_hyperparameters, n_restarts = start, 1
+                      tolerance, local_log_scale = 0.01 * tolerance, "auto"
               hyperparameters = self.trainer.train(
                   objective_function=objective_function,
                   objective_function_gradient=objective_function_gradient,
@@ -1506,6 +1529,7 @@ class GP:
                   mcmc_seed=mcmc_seed,
                   mcmc_log_scale=mcmc_log_scale,
                   n_restarts=n_restarts,
+                  local_log_scale=local_log_scale,
                   bo_args=bo_args,
                   local_optimizer=local_optimizer,
                   global_optimizer=global_optimizer,
@@ -1549,6 +1573,43 @@ class GP:
             return opt_obj
 
     ##################################################################################
+    def _optimum_on_subset(self, bounds, init_hyperparameters, **training):
+        """The more likely, on all the data, of ``init_hyperparameters`` and what ``train(method='local')``
+        finds on a random quarter of the data. None if the GP cannot be built on part of its data,
+        such as with a noise function that returns a vector of fixed length."""
+        def users(function):   # None for the defaults, which are methods of the components
+            return None if getattr(function, "__self__", None) in (self.prior, self.likelihood) else function
+
+        n = len(self.x_data)
+        chosen = np.sort(np.random.choice(n, n // 4, replace=False))
+        x, noise = self.x_data, self.data.noise_variances
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                part = GP([x[i] for i in chosen] if isinstance(x, list) else x[chosen],
+                          self.y_data[chosen],
+                          init_hyperparameters=np.array(init_hyperparameters, dtype=float),
+                          noise_variances=None if noise is None else noise[chosen],
+                          compute_device=self.data.compute_device,
+                          kernel_function=self.prior.kernel_function or "matern",
+                          kernel_function_grad=users(self.prior._dk_dh),
+                          noise_function=users(self.likelihood.noise_function),
+                          noise_function_grad=users(self.likelihood.noise_function_grad),
+                          prior_mean_function=self.prior.prior_mean_function,
+                          prior_mean_function_grad=users(self.prior._dm_dh),
+                          linalg_mode=self.kv.linalg_mode,
+                          gradient_per_direction=self.data.gradient_per_direction,
+                          args=dict(self.args))
+                part.train(hyperparameter_bounds=bounds, method="local", accept_only_if_improved=False, **training)
+            # without an argument the likelihood of the hyperparameters in force, which is cached
+            known = np.array_equal(init_hyperparameters, self.hyperparameters)
+            before = self.log_likelihood(None if known else init_hyperparameters)
+            better = self.log_likelihood(part.hyperparameters) > before
+            return part.hyperparameters if better else np.array(init_hyperparameters, dtype=float)
+        except Exception as e:
+            logger.debug("No training on a subset of the data: {}", e)
+            return None
+
     def _reject_if_not_improved(self, method, hyperparameters, incumbent, ll_incumbent):
         """Roll back to `incumbent` when training moved the likelihood the wrong way.
 

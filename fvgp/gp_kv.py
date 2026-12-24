@@ -531,6 +531,12 @@ class GPkv:
             # factors K itself and keeps V as a vector, so K + V is never formed; an append
             # refactors, at O(N r^2) as cheap as any update would be
             self.low_rank_factor = self.low_rank_factorization(K, V)
+        elif rank_n_update and self.mode == "Chol" and isinstance(K, np.ndarray) and np.ndim(V) == 1 and \
+                len(K) > len(self.Chol_factor):
+            # only the new rows of K + V are needed, so it is not formed
+            n = len(self.Chol_factor)
+            self.Chol_factor = extend_Chol_factor(self.Chol_factor, K[n:, :n], self.addKV(K[n:, n:], V[n:]),
+                                                  compute_device=self.compute_device, args=self.args)
         else:
             KV = self.addKV(K, V)
             logger.debug("K+V computed")
@@ -732,6 +738,14 @@ class GPkv:
             return calculate_Chol_quadratic_diagonal(self.Chol_factor, k, compute_device=self.compute_device,
                                                      args=self.args)
         return np.einsum('ij,ij->j', k, np.asarray(self.solve(k)))
+
+    def cross_solve_product(self, k):
+        """k^T (K+V)^-1 k for a dense k: as W^T W with W = L^-1 k in "Chol" mode, half the work of a full solve."""
+        if self.mode == "Chol" and self.split_factor is None and self.compute_device == "cpu" and \
+                "Chol_solve_compute_device" not in self.args:
+            W = solve_triangular(self.Chol_factor, np.asarray_chkfinite(k), lower=True, check_finite=False)
+            return dense_product(W.T, W)
+        return dense_product(k.T, np.asarray(self.solve(k)))
 
     def _random_logdet(self, KV):
         """Stochastic-Lanczos log-determinant, recording the estimator's own variance.

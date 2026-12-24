@@ -34,6 +34,19 @@ Changes
   ``train`` with ``local`` or ``adam`` reuses the factorization when the optimizer asks for the
   gradient at the point whose likelihood it just got. Appending m points is one block update
   instead of m copies of the factor, and posterior variances need one triangular solve, not two.
+* **Faster training.** With 1000 points or more, ``train(method="local")`` (the default) runs its restarts
+  on a random quarter of the data, and one more optimization on all the data starts at the best result, in
+  logarithmic coordinates and with a 100 times smaller tolerance. 10 to 20 likelihoods of all the data
+  replace 60 to 200. In 48 problems of 2 to 8 dimensions the log-likelihood was never more than 0.7 lower
+  and often higher. ``restart_on_subset=False`` restores the former way. Up to 1000 points the squared
+  distances between points are kept during training, and a likelihood with its gradient takes half the time.
+* **Posterior variances** (``variance_only=True``) no longer build the whole covariance of the prediction
+  points. Appending copies K and its factor on several threads and never forms K + V, in half the time.
+  Matrix products next to a Cholesky solve use scipy's BLAS, because the threads of numpy's own BLAS
+  and those of scipy's slow each other down.
+* **Large SLE GPs**: the searches that set the default bounds of the radius no longer build matrices that
+  are nearly full. The same bounds come out 4 times faster for 10000 points, and 50000 points, which ran
+  out of 15 GB of memory, need 1 GB.
 * **Faster** ``linalg_mode="sparseLU"``: the factorization uses that K + V is symmetric and positive
   definite, and an elimination order made for that, by METIS if ``pymetis`` is installed
   (``pip install fvgp[fast]``) and by minimum degree otherwise. ``args["sparse_LU_ordering"]`` selects

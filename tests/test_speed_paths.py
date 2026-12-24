@@ -144,13 +144,16 @@ def test_training_factors_once_per_point_and_forgets_afterwards(monkeypatch):
     ml, calls = gp.marginal_likelihood, []
     original = gp_dense.DenseFactor.of_matrix.__func__
     monkeypatch.setattr(gp_dense.DenseFactor, "of_matrix",
-                        classmethod(lambda cls, *a: calls.append(1) or original(cls, *a)))
+                        classmethod(lambda cls, *a, **k: calls.append(1) or original(cls, *a, **k)))
+    # during training a GP this small factors through its stored pair distances
+    from_pairs = gp_dense.PairDistances.factor
+    monkeypatch.setattr(gp_dense.PairDistances, "factor", lambda self, *a: calls.append(1) or from_pairs(self, *a))
     trial = np.array([1.2, 0.3, 0.5])
     expected = ml.neg_log_likelihood(trial), ml.neg_log_likelihood_gradient(trial)
     assert len(calls) == 2
     with ml.keep_last_evaluation():
-        assert ml.neg_log_likelihood(trial) == expected[0]
-        assert np.array_equal(ml.neg_log_likelihood_gradient(trial), expected[1])
+        np.testing.assert_allclose(ml.neg_log_likelihood(trial), expected[0], rtol=1e-12)
+        np.testing.assert_allclose(ml.neg_log_likelihood_gradient(trial), expected[1], rtol=1e-10)
         assert len(calls) == 3
         ml.neg_log_likelihood(trial * 1.1)
         assert len(calls) == 4
@@ -325,3 +328,175 @@ def test_a_sparse_factorization_failure_names_the_hyperparameters(monkeypatch):
     def boom(*a, **k): raise RuntimeError("factorization exploded")
     monkeypatch.setattr(gp.marginal_likelihood, "compute_new_KVlogdet_KVinvY", boom)
     with pytest.raises(Exception, match="Linear algebra failed.*exploded"): gp.log_likelihood(np.array([1.1, 0.4, 0.4]))
+
+
+# ---- training ---------------------------------------------------------------------------
+def test_pair_distances_give_the_kernel_and_its_gradient():
+    x, y, rng = _data(70, 3)
+    noise, hps = np.full(70, 1e-2), np.array([1.3, 0.4, 0.5, 0.9])
+    gp = GP(x, y, hps, noise_variances=noise)
+    outside = gp.log_likelihood(hps * 1.1), gp.neg_log_likelihood_gradient(hps * 1.1)
+    with gp.marginal_likelihood.keep_last_evaluation():
+        inside = gp.log_likelihood(hps * 1.1), gp.neg_log_likelihood_gradient(hps * 1.1)
+        assert gp.marginal_likelihood._pairs is not None
+        other = gp.neg_log_likelihood_gradient(hps)     # not the point the pairs were evaluated at
+    assert gp.marginal_likelihood._pairs is None
+    np.testing.assert_allclose(inside[0], outside[0], rtol=1e-12)
+    np.testing.assert_allclose(inside[1], outside[1], rtol=1e-9)
+    np.testing.assert_allclose(other, _reference_gradient(gp, hps, noise), rtol=1e-4)
+
+
+@pytest.mark.parametrize("n", [1, 5, 64, 65, 200])
+def test_a_triangle_of_the_inverse_is_the_inverse(n):
+    A = np.random.default_rng(n).random((n, n))
+    A = A @ A.T + n * np.eye(n)
+    L = gp_lin_alg.calculate_Chol_factor(A)
+    reference = np.linalg.inv(A)
+    np.testing.assert_allclose(gp_lin_alg.calculate_inv_from_chol(L), reference, atol=1e-12)
+    np.testing.assert_allclose(np.triu(gp_lin_alg.calculate_inv_from_chol(L, triangle=True)),
+                               np.triu(reference), atol=1e-12)
+
+
+def _train(gp, seed=0, **kwargs):
+    np.random.seed(seed)
+    gp.train(hyperparameter_bounds=np.array([[1e-2, 1e2], [1e-2, 1e1], [1e-2, 1e1]]), **kwargs)
+    return gp.log_likelihood()
+
+
+def test_restarts_on_a_subset_reach_the_same_optimum(monkeypatch):
+    monkeypatch.setattr("fvgp.gp._SUBSET_MIN_POINTS", 200)
+    x, y, rng = _data(240)
+    y = y + 0.1 * rng.normal(size=240)
+    sizes, train = [], GP.train
+    monkeypatch.setattr(GP, "train", lambda self, *a, **k: (sizes.append(len(self.x_data)), train(self, *a, **k))[1])
+    likelihood = {}
+    for on_subset in (True, False):
+        gp = GP(x, y, np.array([1.0, 0.5, 0.5]), noise_variances=np.full(240, 1e-2))
+        likelihood[on_subset] = _train(gp, restart_on_subset=on_subset)
+    assert sizes == [240, 60, 240]
+    assert abs(likelihood[True] - likelihood[False]) < 0.01
+
+
+def test_without_a_gp_on_a_subset_all_restarts_use_all_the_data(monkeypatch):
+    monkeypatch.setattr("fvgp.gp._SUBSET_MIN_POINTS", 40)
+    x, y, _ = _data(40)
+
+    def noise(x, hps):
+        assert len(x) == 40
+        return np.full(40, 1e-2)
+    gp = GP(x, y, np.array([1.0, 0.5, 0.5]), noise_function=noise)
+    before = gp.log_likelihood()
+    assert gp._optimum_on_subset(np.array([[1e-2, 1e2]] * 3), gp.hyperparameters) is None
+    assert _train(gp, n_restarts=2) > before
+
+
+def test_a_subset_of_a_list_of_points_and_a_better_start(monkeypatch):
+    points = [[float(i)] for i in range(48)]
+
+    def kernel(x1, x2, hps):
+        return hps[0] * np.exp(-np.abs(np.subtract.outer([p[0] for p in x1], [p[0] for p in x2])) / hps[1])
+    gp = GP(points, np.sin(np.arange(48) / 5), np.array([1.0, 2.0]), noise_variances=np.full(48, 1e-2),
+            kernel_function=kernel)
+    bounds = np.array([[1e-2, 1e2], [1e-1, 1e2]])
+    start = gp._optimum_on_subset(bounds, np.array([1.0, 2.0]), n_restarts=1)
+    assert gp.log_likelihood(start) >= gp.log_likelihood()
+    # the start is kept where the subset does worse
+    gp.train(hyperparameter_bounds=bounds, n_restarts=5)
+    np.testing.assert_array_equal(gp._optimum_on_subset(bounds, gp.hyperparameters, max_iter=1), gp.hyperparameters)
+
+
+def test_local_optimization_in_log_coordinates():
+    x, y, rng = _data(60)
+    y = y + 0.1 * rng.normal(size=60)
+    gp = GP(x, y, np.array([1.0, 0.5, 0.5]), noise_variances=np.full(60, 1e-2))
+    bounds, seen = np.array([[1e-2, 1e2], [1e-2, 1e1], [1e-2, 1e1]]), []
+    found = [gp.trainer.local_optimize(gp.marginal_likelihood.neg_log_likelihood,
+                                       gp.marginal_likelihood.neg_log_likelihood_gradient, None,
+                                       bounds, gp.hyperparameters, tolerance=1e-8, n_restarts=1, log_scale=log,
+                                       callback=lambda x, f, start, iteration: seen.append(x)) for log in ("auto", False)]
+    assert np.all(np.array(seen) >= bounds[:, 0]) and np.all(np.array(seen) <= bounds[:, 1])
+    np.testing.assert_allclose(found[0][0], found[1][0], rtol=1e-2)
+
+
+# ---- appending and the posterior --------------------------------------------------------
+def test_dense_product_is_the_matrix_product():
+    rng = np.random.default_rng(0)
+    A, B = rng.random((7, 5)), rng.random((5, 3))
+    for a in (A, np.asfortranarray(A), A[::1, :], np.repeat(A, 2, axis=1)[:, ::2]):
+        for b in (B, np.asfortranarray(B)):
+            np.testing.assert_allclose(gp_lin_alg.dense_product(a, b), A @ B, rtol=1e-14)
+    np.testing.assert_allclose(gp_lin_alg.dense_product(A, B[:, 0]), A @ B[:, 0])
+    np.testing.assert_allclose(gp_lin_alg.dense_product(sparse.csr_matrix(A), B), A @ B)
+    with pytest.raises(ValueError, match="do not match"): gp_lin_alg.dense_product(A, B.T)
+
+
+@pytest.mark.parametrize("n", [30, 700])      # 700 x 700 entries are copied by several threads
+def test_an_appended_gp_is_the_gp_of_all_the_data(n):
+    x, y, _ = _data(n + 3)
+    noise, hps = np.linspace(1e-2, 2e-2, n + 3), np.array([1.0, 0.5, 0.5])
+    whole = GP(x, y, hps, noise_variances=noise, prior_mean_function=lambda x, h: np.zeros(len(x)))
+    parts = GP(x[:n], y[:n], hps, noise_variances=noise[:n], prior_mean_function=lambda x, h: np.zeros(len(x)))
+    parts.update_gp_data(x[n:n + 1], y[n:n + 1], noise_variances_new=noise[n:n + 1])
+    parts.update_gp_data(x[n + 1:], y[n + 1:], noise_variances_new=noise[n + 1:])
+    np.testing.assert_allclose(parts.K, whole.K, atol=1e-14)
+    np.testing.assert_allclose(parts.kv.Chol_factor, whole.kv.Chol_factor, atol=1e-10)
+    np.testing.assert_allclose(parts.log_likelihood(), whole.log_likelihood(), rtol=1e-10)
+    new = np.random.default_rng(1).random((9, 2))
+    a, b = parts.posterior_covariance(new), whole.posterior_covariance(new)
+    np.testing.assert_allclose(a["S"], b["S"], atol=1e-10)
+    k = _reference_matern(x, new, hps)
+    S = _reference_matern(new, new, hps) - k.T @ np.linalg.solve(_reference_matern(x, x, hps) + np.diag(noise), k)
+    np.testing.assert_allclose(b["S"], S, atol=1e-10)
+
+
+# ---- SLE --------------------------------------------------------------------------------
+def _sle_points(kind):
+    rng = np.random.default_rng(3)
+    if kind == "uniform": return rng.random((300, 2))
+    if kind == "grid": return np.stack(np.meshgrid(*[np.arange(17.0)] * 2), -1).reshape(-1, 2)
+    if kind == "few": return rng.random((5, 2))
+    # clusters of very different densities, some points repeated: far more than 8 neighbors are needed
+    return np.vstack([rng.normal(size=(80, 2)) * s + c for s, c in ((1e-3, 0), (1e-1, 3), (1.0, 9))] + [np.zeros((12, 2))])
+
+
+@pytest.mark.parametrize("kind", ["uniform", "grid", "few", "clusters"])
+@pytest.mark.parametrize("neighbors", [None, 4])
+def test_sle_neighbor_searches_match_the_dense_ones(kind, neighbors):
+    x = _sle_points(kind)
+    trees = sle.SLEKernel(neighbors=neighbors).for_data(x)
+    dense = sle.SLEKernel(neighbors=neighbors, distance=lambda a, b: sle._distances(a, b)).for_data(x)
+    for per_row in (None, 12):
+        np.testing.assert_allclose(trees.hyperparameter_bounds(x, x[:, 0], per_row),
+                                   dense.hyperparameter_bounds(x, x[:, 0], per_row), rtol=1e-10)
+    hps = np.array([1.2, 0.7, 1.0, 1.7 if neighbors else 1.1])
+    np.testing.assert_allclose(trees(x, x, hps).toarray(), dense(x, x, hps).toarray(), atol=1e-12)
+    np.testing.assert_allclose(trees(x, x.copy(), hps).toarray(), trees(x, x, hps).toarray(), atol=1e-14)
+
+
+def test_the_radius_search_never_builds_a_full_matrix(monkeypatch):
+    x = np.random.default_rng(0).random((2000, 2))
+    kernel, stored, call = sle.SLEKernel(neighbors=10).for_data(x), [], sle.SLEKernel.__call__
+
+    def counted(self, x1, x2, hps):
+        S = call(self, x1, x2, hps)
+        stored.append(S.nnz / S.shape[0])
+        return S
+    monkeypatch.setattr(sle.SLEKernel, "__call__", counted)
+    kernel.hyperparameter_bounds(x, x[:, 0], per_row=50)
+    assert max(stored) < 400                          # out of 2000: doubling a radius in 2-D adds a factor 4
+
+
+def test_variances_at_many_points_are_the_diagonal_of_the_covariance():
+    x, y, rng = _data(40)
+    new, shapes = rng.random((150, 2)), []
+
+    def kernel(x1, x2, hps):
+        shapes.append((len(x1), len(x2)))
+        return _reference_matern(x1, x2, hps)
+    for chosen in (kernel, "sle"):
+        gp = GP(x, y, noise_variances=np.full(40, 1e-2), kernel_function=chosen,
+                init_hyperparameters=np.array([1.0, 0.5, 0.5] + [1.7] * (chosen == "sle")))
+        whole = gp.posterior_covariance(new)
+        shapes.clear()
+        np.testing.assert_allclose(gp.posterior_covariance(new, variance_only=True)["v(x)"], whole["v(x)"], atol=1e-11)
+        assert (150, 150) not in shapes

@@ -13,14 +13,17 @@ never leaves the device: only y - m goes there and (K+V)^-1 (y - m) and the grad
 With the default kernel even K is computed there; any other kernel's K is sent once.
 """
 import numpy as np
+from scipy.linalg import blas, lapack
 
 from .gp_lin_alg import (NonPositiveDefiniteError, _device_cholesky, _device_copy, _device_triangular_solve,
-                         _double_precision_engine, _non_pd_message, _normalize_args, _to_device, _to_host,
+                         _double_precision_engine, _non_pd_message, _normalize_args,
+                         _short_non_pd_message, _to_device, _to_host,
                          calculate_Chol_factor, calculate_Chol_logdet, calculate_Chol_solve,
                          calculate_inv_from_chol)
 from .kernels import _map_row_blocks, _points
 
 _DEVICE_ROWS = 2048   # rows per block on the GPU, which bounds the temporaries
+PAIRS_MAX_POINTS = 1000   # up to here PairDistances is faster than the kernel in threaded row blocks
 _DEVICE_BLOCK = 512   # size of the diagonal blocks in the inverse on the GPU
 
 
@@ -89,9 +92,11 @@ class DenseFactor:
         self.factor, self.engine, self.compute_device, self.args = factor, engine, compute_device, args
 
     @classmethod
-    def of_matrix(cls, KV, compute_device="cpu", args=None):
+    def of_matrix(cls, KV, compute_device="cpu", args=None, overwrite=False):
+        """From K + V, which is destroyed with ``overwrite``."""
         engine = device_engine(compute_device, args)
-        if engine is None: return cls(calculate_Chol_factor(KV, compute_device, args), None, compute_device, args)
+        if engine is None:
+            return cls(calculate_Chol_factor(KV, compute_device, args, overwrite), None, compute_device, args)
         try:
             return cls(_device_cholesky(_to_device(KV, engine, args), engine), engine, compute_device, args)
         except Exception as e:
@@ -105,9 +110,7 @@ class DenseFactor:
             return cls(_device_matern_factor(x, hyperparameters, V, engine, args), engine, "gpu", args)
         except Exception as e:
             if _is_non_pd(e):
-                raise NonPositiveDefiniteError(f"Cholesky factorization failed: K + V is not positive definite "
-                                               f"to working precision; add noise or remove near-duplicate "
-                                               f"points. Original linear-algebra error: {e}") from e
+                raise NonPositiveDefiniteError(_short_non_pd_message(e)) from e
             raise
 
     @classmethod
@@ -126,9 +129,11 @@ class DenseFactor:
         if self.engine is None: return calculate_Chol_logdet(self.factor, self.compute_device, self.args)
         return 2.0 * float(np.sum(np.log(_to_host(self.factor.diagonal(), self.engine))))
 
-    def inverse(self):
-        """The explicit inverse, symmetric, where the factor is."""
-        if self.engine is None: return calculate_inv_from_chol(self.factor, self.compute_device, self.args)
+    def inverse(self, triangle=False):
+        """The explicit inverse, symmetric, where the factor is; with ``triangle`` its upper triangle
+        and anything below."""
+        if self.engine is None:
+            return calculate_inv_from_chol(self.factor, self.compute_device, self.args, triangle)
         return _device_inverse(self.factor, self.engine, self.args)
 
 
@@ -162,6 +167,53 @@ def _device_inverse(L, engine, args):
     return W
 
 
+class PairDistances:
+    """The default kernel on fixed points at many hyperparameters: what training a small GP repeats.
+
+    (x_i - x_j)^2 does not depend on the hyperparameters, so it is computed once, per dimension and
+    for the pairs i < j only. An evaluation is then a weighted sum and one exponential per pair, and
+    the gradient reuses both. For ``PAIRS_MAX_POINTS`` points and D dimensions the storage is
+    N^2 / 2 (D + 3) numbers.
+    """
+
+    def __init__(self, x):
+        x = np.asarray(x, dtype=float)
+        i, j = np.triu_indices(len(x), 1)
+        self.n, self.pairs, self.hyperparameters = len(x), i * len(x) + j, None
+        self.squares = [(column[i] - column[j]) ** 2 for column in x.T]
+
+    def factor(self, hyperparameters, V):
+        """Lower Cholesky factor of K + diag(V); keeps what :py:meth:`contraction` needs."""
+        distance = np.zeros(len(self.pairs))
+        for square, length in zip(self.squares, hyperparameters[1:], strict=False):
+            distance += square * (3.0 / length ** 2)
+        self.distance = np.sqrt(distance, out=distance)
+        self.exponential = np.exp(-distance)
+        KV = np.zeros((self.n, self.n), order="F")
+        # the upper triangle of the C-ordered transpose is the lower one of KV, which potrf reads
+        KV.T.reshape(-1)[self.pairs] = hyperparameters[0] * (1.0 + distance) * self.exponential
+        KV.reshape(-1, order="F")[::self.n + 1] = hyperparameters[0] + V
+        L, info = lapack.dpotrf(KV, lower=1, overwrite_a=1)
+        if info != 0: raise NonPositiveDefiniteError(_short_non_pd_message(f"potrf info = {info}"))
+        self.hyperparameters = np.array(hyperparameters)
+        return L
+
+    def evaluated_at(self, hyperparameters):
+        """Whether the last :py:meth:`factor` was at these hyperparameters."""
+        return np.array_equal(self.hyperparameters, hyperparameters)
+
+    def contraction(self, hyperparameters, G):
+        """:py:func:`fvgp.kernels.matern_anisotropic_diff1_contraction` at the ``hyperparameters`` of the
+        last :py:meth:`factor`; reads the upper triangle of ``G``."""
+        W = G.reshape(-1)[self.pairs]
+        W *= self.exponential
+        gradient = np.zeros(len(hyperparameters))
+        gradient[0] = np.trace(G) + 2.0 * (np.einsum('i,i->', W, self.distance) + W.sum())
+        for i, square in enumerate(self.squares):
+            gradient[i + 1] = 6.0 * hyperparameters[0] / hyperparameters[i + 1] ** 3 * np.einsum('i,i->', W, square)
+        return gradient
+
+
 def _is_non_pd(error):
     """Whether a factorization failed because of the matrix, and not, say, for lack of GPU memory."""
     return isinstance(error, np.linalg.LinAlgError) or type(error).__name__ in ("LinAlgError", "_LinAlgError")
@@ -169,15 +221,18 @@ def _is_non_pd(error):
 
 class LikelihoodDerivative:
     """2 dL/dK = (K+V)^-1 - B B^T / k for the k columns ``B`` of (K+V)^-1 (y - m), with L the negative
-    log marginal likelihood averaged over the columns. Overwrites ``inverse``."""
+    log marginal likelihood averaged over the columns. Overwrites ``inverse``, of which ``triangle``
+    says that only the upper triangle is there, and so in the result."""
 
-    def __init__(self, inverse, B, engine=None, args=None):
+    def __init__(self, inverse, B, engine=None, args=None, triangle=False):
         self.engine, self.args = engine, args
         self._host_G = None
         if engine is None:
             def subtract(a, b):
                 for column in B.T: inverse[a:b] -= np.multiply.outer(column[a:b] / B.shape[1], column)
-            _map_row_blocks(subtract, *inverse.shape)
+            if triangle:   # of a C-ordered matrix the upper triangle, which is the lower one to BLAS
+                for column in B.T: blas.dsyr(-1.0 / B.shape[1], column, lower=1, a=inverse.T, overwrite_a=1)
+            else: _map_row_blocks(subtract, *inverse.shape)
             self.G = inverse
         else:
             B = _to_device(np.array(B, dtype=float), engine, args)
