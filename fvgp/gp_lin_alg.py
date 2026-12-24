@@ -19,7 +19,7 @@ from collections import deque
 import numpy as np
 from loguru import logger
 from scipy import sparse
-from scipy.linalg import cho_factor, cholesky, cho_solve, lapack, solve_triangular
+from scipy.linalg import blas, cho_factor, cholesky, cho_solve, eigh, lapack, solve_triangular
 from scipy.sparse import identity
 from scipy.sparse.linalg import cg, minres, onenormest, splu, spsolve, spsolve_triangular
 
@@ -29,6 +29,12 @@ warnings.simplefilter("once", UserWarning)
 class NonPositiveDefiniteError(np.linalg.LinAlgError):
     """Covariance matrix is not positive definite."""
     pass
+
+
+def _short_non_pd_message(original_error):
+    """For a matrix that is no longer there to be examined."""
+    return ("Cholesky factorization failed: K + V is not positive definite to working precision; add noise or "
+            f"remove near-duplicate points. Original linear-algebra error: {original_error}")
 
 
 def _non_pd_message(M, original_error):
@@ -409,15 +415,16 @@ def calculate_LU_logdet(LU, args=None):
 # Dense Cholesky
 # --------------------------------------------------------------------------
 
-def calculate_Chol_factor(M, compute_device="cpu", args=None):
-    """Return the lower-triangular Cholesky factor of the symmetric PD matrix ``M``."""
+def calculate_Chol_factor(M, compute_device="cpu", args=None, overwrite=False):
+    """Return the lower-triangular Cholesky factor of the symmetric PD matrix ``M``, on the CPU in
+    the memory of ``M`` with ``overwrite``."""
     assert isinstance(M, np.ndarray), "M must be np.ndarray for Cholesky factorization"
     args = _normalize_args(args)
     if "Chol_factor_compute_device" in args: compute_device = args["Chol_factor_compute_device"]
     logger.debug(f"calculate_Chol_factor on {compute_device}")
     try:
         if compute_device == "cpu":
-            c = cholesky(M, lower=True)
+            c = cholesky(M.T, lower=True, overwrite_a=overwrite)   # M.T = M is in LAPACK's order
         elif compute_device == "gpu":
             engine = _double_precision_engine(args)
             if engine is not None:
@@ -429,13 +436,22 @@ def calculate_Chol_factor(M, compute_device="cpu", args=None):
                     "No usable GPU backend found for Cholesky factorization. Falling back to CPU.",
                     stacklevel=2,
                 )
-                c = cholesky(M, lower=True)
+                c = cholesky(M.T, lower=True, overwrite_a=overwrite)
         else:
             raise Exception("No valid compute device found. ")
     except (np.linalg.LinAlgError, RuntimeError) as e:
         if "out of memory" in str(e).lower(): raise   # the GPU's, not a property of M
-        raise NonPositiveDefiniteError(_non_pd_message(M, e)) from e
+        raise NonPositiveDefiniteError(_short_non_pd_message(e) if overwrite else _non_pd_message(M, e)) from e
     return c
+
+
+def copy_rows(target, source):
+    """``target[:] = source`` for matrices, on several threads if they are large. What takes the time
+    for a new array is that the system hands out its memory page by page, which threads can share."""
+    from .kernels import _map_row_blocks   # kernels imports this module
+
+    def work(a, b): target[a:b] = source[a:b]
+    _map_row_blocks(work, *source.shape)
 
 
 def update_Chol_factor(old_chol_factor, new_matrix, compute_device="cpu", args=None):
@@ -447,8 +463,14 @@ def update_Chol_factor(old_chol_factor, new_matrix, compute_device="cpu", args=N
     assert isinstance(new_matrix, np.ndarray), "new_matrix must be np.ndarray for Cholesky update"
     logger.debug("update_Chol_factor")
     size = len(old_chol_factor)
-    KV = new_matrix
-    L = cholesky_update_rank_n(old_chol_factor, KV[size:, 0:size].T, KV[size:, size:], args=args)
+    return extend_Chol_factor(old_chol_factor, new_matrix[size:, :size], new_matrix[size:, size:],
+                              compute_device=compute_device, args=args)
+
+
+def extend_Chol_factor(old_chol_factor, rows, corner, compute_device="cpu", args=None):
+    """:py:func:`update_Chol_factor` from the new rows alone: ``rows`` (m x n) left of ``corner`` (m x m)."""
+    size = len(old_chol_factor)
+    L = cholesky_update_rank_n(old_chol_factor, rows.T, corner, args=args)
     if compute_device == "gpu" and id(old_chol_factor) in _DEVICE_COPIES:
         engine = _double_precision_engine(args)
         if engine is not None:
@@ -737,13 +759,13 @@ class SparsePlusLowRank:
 
     def __init__(self, U, P):
         self.U, self.P = U, P
-        M = np.eye(U.shape[1]) + U.T @ P
+        M = np.eye(U.shape[1]) + dense_product(U.T, P)
         # P comes from an iterative solver in some modes, so M is symmetric only up to its tolerance
         self._M_factor = cho_factor(0.5 * (M + M.T), lower=True)
 
     def correct(self, X):
         """C^-1 b, given X = A^-1 b."""
-        return X - self.P @ cho_solve(self._M_factor, self.U.T @ X)
+        return X - dense_product(self.P, cho_solve(self._M_factor, dense_product(self.U.T, X)))
 
     def logdet_correction(self):
         """log|C| - log|A|."""
@@ -765,8 +787,8 @@ def compress_low_rank_factor(U, noise_variances, args=None):
     if tol is None: return U
     V = noise_variances
     noise = float(np.min(V if np.ndim(V) == 1 and not sparse.issparse(V) else V.diagonal()))
-    eigenvalues, vectors = np.linalg.eigh(U.T @ U)
-    return U @ vectors[:, eigenvalues > float(tol) * noise]
+    eigenvalues, vectors = eigh(dense_product(U.T, U))
+    return dense_product(U, vectors[:, eigenvalues > float(tol) * noise])
 
 
 def _pivoted_cholesky(K, rank, tol):
@@ -2036,11 +2058,11 @@ def cholesky_update_rank_n(L, b, c, compute_device="cpu", args=None):
     n, m = L.shape[0], b.shape[1]
     W = solve_triangular(L, b, lower=True, check_finite=False)
     L_prime = np.zeros((n + m, n + m), dtype=L.dtype, order="F")   # the order LAPACK solves with, without a copy
-    L_prime[:n, :n] = L
+    copy_rows(L_prime[:n, :n].T, L.T)
     L_prime[n:, :n] = W.T
-    schur = c - W.T @ W
+    schur = c - dense_product(W.T, W)
     try:
-        L_prime[n:, n:] = np.linalg.cholesky(schur)
+        L_prime[n:, n:] = cholesky(schur, lower=True)
     except np.linalg.LinAlgError as e:
         raise NonPositiveDefiniteError(_rank1_update_non_pd_message(np.linalg.eigvalsh(schur)[0])) from e
     return L_prime
@@ -2124,8 +2146,9 @@ def calculate_inv(A, compute_device='cpu', args=None):
         return np.linalg.inv(A)
 
 
-def calculate_inv_from_chol(L, compute_device="cpu", args=None):
-    """Return A⁻¹ by solving A x = I using the pre-computed Cholesky factor ``L``."""
+def calculate_inv_from_chol(L, compute_device="cpu", args=None, triangle=False):
+    """Return A⁻¹ using the pre-computed Cholesky factor ``L``; with ``triangle`` only its upper
+    triangle has to be right, which saves filling the other one on the CPU."""
     logger.debug("calculate_inv_from_chol")
     if compute_device not in ("cpu", "gpu"): raise Exception("No valid compute device found.")
     engine = _double_precision_engine(args) if compute_device == "gpu" else None
@@ -2138,7 +2161,8 @@ def calculate_inv_from_chol(L, compute_device="cpu", args=None):
     # the identity. It returns one triangle.
     A_inv, info = lapack.dpotri(L, lower=1)
     if info != 0: raise NonPositiveDefiniteError(f"the Cholesky factor is singular (potri info = {info})")
-    return _mirror_lower(A_inv)
+    # transposed, which for a symmetric matrix only changes LAPACK's column-major order to numpy's
+    return (A_inv if triangle else _mirror_lower(A_inv)).T
 
 
 def _mirror_lower(A, block=512):
@@ -2146,8 +2170,10 @@ def _mirror_lower(A, block=512):
     n = len(A)
     for i in range(0, n, block):
         end = min(i + block, n)
-        corner = np.tril(A[i:end, i:end])
-        A[i:end, i:end] = corner + np.tril(corner, -1).T
+        if block > 64: _mirror_lower(A[i:end, i:end], 64)
+        else:
+            corner = np.tril(A[i:end, i:end])
+            A[i:end, i:end] = corner + np.tril(corner, -1).T
         for j in range(end, n, block): A[i:end, j:j + block] = A[j:j + block, i:end].T
     return A
 
@@ -2213,6 +2239,21 @@ def solve(A, b, compute_device='cpu', args=None):
             return x
     else:
         raise Exception("No valid solve method specified")
+
+
+def dense_product(A, B):
+    """``A @ B`` for matrices, by the BLAS library of scipy, which the Cholesky factor and its solves use.
+
+    numpy and scipy bring one OpenBLAS each, with its own threads, which keep spinning for a while
+    after a call. A numpy product right after a scipy solve therefore competes with them for the
+    cores: measured, 68 ms instead of 23 ms for the two together at N = 5000 and 140 columns.
+    """
+    if not all(type(M) is np.ndarray and M.ndim == 2 and M.dtype == np.float64 and M.size for M in (A, B)):
+        return A @ B
+    if A.shape[1] != B.shape[0]: raise ValueError(f"shapes {A.shape} and {B.shape} do not match")
+    # BLAS wants column-major arrays: a C-ordered matrix goes in as the transpose of its transpose
+    a, b = not A.flags.f_contiguous, not B.flags.f_contiguous
+    return blas.dgemm(1.0, A.T if a else A, B.T if b else B, trans_a=a, trans_b=b)
 
 
 def matmul(A, B, compute_device="cpu", args=None):

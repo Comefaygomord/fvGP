@@ -3,7 +3,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
-from .gp_dense import DenseFactor, LikelihoodDerivative, device_engine
+from .gp_dense import PAIRS_MAX_POINTS, DenseFactor, LikelihoodDerivative, PairDistances, device_engine
 from .gp_lin_alg import *
 from loguru import logger
 
@@ -28,7 +28,7 @@ class GPMarginalLikelihood:
         # the last dense evaluation, kept only inside keep_last_evaluation()
         self._keep_evaluation = False
         self._last_evaluation = None
-
+        self._pairs = None   # PairDistances of a small data set, likewise
 
     ##################################################################
     @property
@@ -206,7 +206,7 @@ class GPMarginalLikelihood:
         try:
             yield
         finally:
-            self._keep_evaluation, self._last_evaluation = False, None
+            self._keep_evaluation, self._last_evaluation, self._pairs = False, None, None
 
     def _evaluate_dense(self, hyperparameters):
         """Prior mean, factor of K + V, and (K+V)^-1 (y - m) at trial hyperparameters."""
@@ -218,11 +218,18 @@ class GPMarginalLikelihood:
         engine = device_engine(self.compute_device, self.args) if self.compute_device == "gpu" else None
         if engine is not None and self.default_kernel and isinstance(V, np.ndarray) and np.ndim(V) == 1:
             factor = DenseFactor.of_default_kernel(self.x_data, hyperparameters, V, engine, self.args)
+        elif self._keep_evaluation and self.compute_device == "cpu" and self.default_kernel and \
+                isinstance(V, np.ndarray) and np.ndim(V) == 1 and len(self.x_data) <= PAIRS_MAX_POINTS:
+            if self._pairs is None: self._pairs = PairDistances(self.x_data)
+            factor = DenseFactor(self._pairs.factor(hyperparameters, V), None, self.compute_device, self.args)
         else:
             K = self.compute_prior_covariance_matrix(self.x_data, hyperparameters)
-            KV = self.addKV(K, V)
+            if self.default_kernel and isinstance(V, np.ndarray) and np.ndim(V) == 1:
+                KV = K   # made for this evaluation; a user's kernel may return a matrix it keeps
+                KV[np.diag_indices(len(KV))] += V
+            else: KV = self.addKV(K, V)
             if sparse.issparse(KV): KV = KV.toarray()
-            factor = DenseFactor.of_matrix(KV, self.compute_device, self.args)
+            factor = DenseFactor.of_matrix(KV, self.compute_device, self.args, overwrite=self.default_kernel)
         KVinvY = factor.solve(self.y_data - self.mean_columns(m)).reshape(self.y_data.shape)
         evaluation = SimpleNamespace(hyperparameters=np.array(hyperparameters), m=m, factor=factor, KVinvY=KVinvY)
         if self._keep_evaluation: self._last_evaluation = evaluation
@@ -350,11 +357,14 @@ class GPMarginalLikelihood:
         # gradient averages theirs; `component` selects one. The trace term is the same for all.
         B = KVinvY if component is None else KVinvY[:, [component]]
         # dL/dh = 1/2 sum_ij G_ij d(K+V)_ij/dh with the same G for every h
-        derivative = LikelihoodDerivative(inverse, B, engine, self.args)
+        pairs = self._pairs if self._pairs is not None and self._pairs.evaluated_at(hyperparameters) else None
+        derivative = LikelihoodDerivative(inverse, B, engine, self.args, triangle=pairs is not None)
         directions = range(len(hyperparameters))
         try:
             if engine is not None and self.default_kernel:
                 dL_dH = derivative.default_kernel_gradient(self.x_data, hyperparameters)
+            elif pairs is not None:
+                dL_dH = pairs.contraction(hyperparameters, derivative.host_G)
             else:
                 dL_dH = self.hyperparameter_gradient(self.x_data, hyperparameters, derivative.host_G)
             if self.gradient_per_direction:
@@ -394,7 +404,8 @@ class GPMarginalLikelihood:
             else:
                 evaluation = self._evaluate_dense(hyperparameters)
                 factor, KVinvY = evaluation.factor, evaluation.KVinvY
-            return KVinvY, factor.inverse(), factor.engine, hyperparameters
+            triangle = self._pairs is not None and self._pairs.evaluated_at(hyperparameters)
+            return KVinvY, factor.inverse(triangle), factor.engine, hyperparameters
 
         if current: K, V, m = self._get_KVm()
         else:
@@ -550,6 +561,6 @@ class GPMarginalLikelihood:
         self.__dict__.update(state)
         if "_warm_start_KVinvY" not in self.__dict__:
             self._warm_start_KVinvY = None
-        self._keep_evaluation, self._last_evaluation = False, None
+        self._keep_evaluation, self._last_evaluation, self._pairs = False, None, None
 
 

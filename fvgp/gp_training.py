@@ -46,6 +46,7 @@ class GPtraining:
               mcmc_seed=None,
               mcmc_log_scale="auto",
               n_restarts=5,
+              local_log_scale=False,
               bo_args=None,
               dask_client=None,
               info=False):
@@ -104,6 +105,7 @@ class GPtraining:
                 tolerance=tolerance,
                 max_iter=max_iter,
                 constraints=constraints,
+                log_scale=local_log_scale,
                 info=info)
         ############################
         ####hybrid optimization:####
@@ -679,6 +681,7 @@ class GPtraining:
                        tolerance=0.0001,
                        max_iter=120,
                        constraints=(),
+                       log_scale=False,
                        info=False,
                        callback=None,
                        early_stop=None):
@@ -688,7 +691,28 @@ class GPtraining:
         iteration)`` is called after every iteration; ``early_stop()`` returning True ends
         the run there, through scipy's ``StopIteration`` (optimizers that do not honor it
         stop before the next start instead). Returns the best ``(x, f(x))``.
+
+        ``log_scale`` (see :py:func:`fvgp.gp_mcmc.resolve_log_scale`) optimizes over the
+        logarithm of those hyperparameters: the same optima in better-scaled coordinates.
+        For optimizers that need no Hessian, and without constraints.
         """
+        logged = resolve_log_scale(log_scale, hyperparameter_bounds)
+        if logged is not None:
+            gradient, bounds = objective_function_gradient, hyperparameter_bounds
+
+            def to_theta(u):
+                theta = np.array(u, dtype=float)
+                theta[logged] = np.exp(theta[logged])
+                return np.clip(theta, bounds[:, 0], bounds[:, 1])   # exp(log(b)) can miss b by one digit
+
+            def to_u(theta):
+                u = np.array(theta, dtype=float)
+                u[logged] = np.log(u[logged])
+                return u
+
+            def gradient_u(u):
+                theta = to_theta(u)
+                return np.where(logged, theta, 1.0) * gradient(theta)
         # A single local run is not reliable: on an 11-hyperparameter GP, 17 of 20 runs
         # from uniformly drawn starts stopped on a near-flat plateau (large length scales)
         # with a test error 6-10x too high. So the run is repeated from n_restarts - 1
@@ -696,12 +720,12 @@ class GPtraining:
         # bounds are positive and span a decade (the MCMC's log-scale rule), uniformly
         # elsewhere: log-uniform starts cover all scales, and cut those failures to 7 of 20.
         starts = [np.asarray(init_hyperparameters, dtype=float)]
-        log_scale = resolve_log_scale("auto", hyperparameter_bounds)
+        wide = resolve_log_scale("auto", hyperparameter_bounds)
         for _ in range(max(1, int(n_restarts)) - 1):
             start = np.random.uniform(hyperparameter_bounds[:, 0], hyperparameter_bounds[:, 1])
-            if log_scale is not None:
-                start[log_scale] = np.exp(np.random.uniform(np.log(hyperparameter_bounds[log_scale, 0]),
-                                                            np.log(hyperparameter_bounds[log_scale, 1])))
+            if wide is not None:
+                start[wide] = np.exp(np.random.uniform(np.log(hyperparameter_bounds[wide, 0]),
+                                                       np.log(hyperparameter_bounds[wide, 1])))
             starts.append(start)
         best = None
         for k, start in enumerate(starts):
@@ -723,21 +747,26 @@ class GPtraining:
                         print(f"fvGP local iteration {_local_state['i']}: "
                               f"f(x)= {float(intermediate_result.fun)}")
                     if callback is not None:
-                        callback(intermediate_result.x, float(intermediate_result.fun), k, _local_state["i"])
+                        x = intermediate_result.x
+                        callback(x if logged is None else to_theta(x), float(intermediate_result.fun),
+                                 k, _local_state["i"])
                     if early_stop is not None and early_stop(): raise StopIteration
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
+                if logged is None:
+                    problem = dict(fun=objective_function, x0=start, jac=objective_function_gradient,
+                                   hess=objective_function_hessian, bounds=hyperparameter_bounds)
+                else:
+                    problem = dict(fun=lambda u: objective_function(to_theta(u)), x0=to_u(start), jac=gradient_u,
+                                   bounds=np.stack([to_u(b) for b in bounds.T], axis=1))
                 OptimumEvaluation = minimize(
-                    objective_function,
-                    start,
+                    **problem,
                     method=local_optimizer,
-                    jac=objective_function_gradient,
-                    hess=objective_function_hessian,
-                    bounds=hyperparameter_bounds,
                     tol=tolerance,
                     callback=progress,
                     constraints=constraints,
                     options={"maxiter": max_iter})
+            if logged is not None: OptimumEvaluation["x"] = to_theta(OptimumEvaluation["x"])
             if OptimumEvaluation["success"]:
                 logger.debug(f"fvGP local optimization successfully concluded with result: "
                              f"{OptimumEvaluation['fun']} at {OptimumEvaluation['x']}")
