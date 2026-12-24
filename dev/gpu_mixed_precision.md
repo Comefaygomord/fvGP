@@ -28,13 +28,14 @@ Storage on the card is one float32 matrix. With the default kernel K is not form
 ## Accuracy
 
 Against float64 on a CPU (n = 1500 and 4000, D = 3 and 8, extreme hyperparameters included): log-determinant within
-1e-6 to 2e-3, solves within 1e-7. Training reaches the same optimum.
+1e-6 to 2e-3, solves within 1e-7. Training reaches the same optimum (see below for an extreme case).
 
 ## Speed
 
 Kaggle, one Tesla T4 (15 GB), one job per card with two cards at work at once, Matern-3/2 with one length scale per
 dimension, learned noise, 2000 test points. GPyTorch: exact GP, float32, Cholesky (forced; its default for more than
-800 points is conjugate gradients). Runs before the training change of PR 21.
+800 points is conjugate gradients).
+The tables other than the one on full training were made before the training change of PR 21.
 
 One likelihood with its gradient, 3-D, seconds:
 
@@ -48,24 +49,30 @@ One likelihood with its gradient, 3-D, seconds:
 | 20000 | | **3.6 to 4.2** | out of memory |
 | 30000 | | **11.5** | not run |
 
-Full training (fvGP: its default, 5 starts; GPyTorch: 1 start), seconds, and the error against the true function:
+Full training, seconds. fvGP: its default, 5 starts (from 1000 points on, on a quarter of the data), and one start;
+GPyTorch: one start, L-BFGS-B (BoTorch's `fit_gpytorch_mll_scipy`). RMSE against the true function:
 
-| n | D | fvGP | GPyTorch | fvGP RMSE | GPyTorch RMSE |
-|---|---|---|---|---|---|
-| 1000 | 3 | 0.9 | **0.72** | 0.0275 | 0.0277 |
-| 1000 | 8 | 1.3 | **0.51** | 0.0309 | 0.0304 |
-| 2000 | 3 | 2.7 | **1.6** | 0.0212 | 0.0215 |
-| 2000 | 8 | 4.3 | **0.9** | 0.0229 | 0.0230 |
-| 5000 | 3 | **2.6** | 9.8 | 0.0163 | 0.0169 |
-| 5000 | 8 | **4.4** | 9.2 | 0.0164 | 0.0164 |
-| 10000 | 3 | **8.9** | 58 | 0.0117 | 0.0120 |
-| 10000 | 8 | **10.4** | 92 | 0.0134 | 0.0159 |
+| n | D | fvGP, 5 starts | fvGP, 1 start | GPyTorch | fvGP RMSE | GPyTorch RMSE |
+|---|---|---|---|---|---|---|
+| 1000 | 3 | 0.96 | **0.70** | 0.72 | 0.0275 | 0.0277 |
+| 1000 | 8 | 1.5 | 1.0 | **0.51** | 0.0308 | 0.0304 |
+| 2000 | 3 | 3.3 | **1.2** | 1.6 | 0.0212 | 0.0215 |
+| 2000 | 8 | 5.0 | 2.3 | **0.9** | 0.0229 | 0.0230 |
+| 5000 | 3 | **2.7** | 7.3 | 9.8 | 0.0163 | 0.0169 |
+| 5000 | 8 | **4.4** | 12.7 | 9.2 | 0.0164 | 0.0164 |
+| 10000 | 3 | **9.4** | | 56 | 0.0117 | 0.0120 |
+| 10000 | 8 | **16.6** | | 94 | 0.0134 | 0.0159 |
+| 20000 | 3 | **44** | | out of memory | 0.0093 | |
+| 20000 | 8 | **79** | | out of memory | 0.0099 | |
 
-GPyTorch's 10000-point times are from an earlier run in which another job shared the CPU. A single start of fvGP
-(`n_restarts=1`) is faster still below 5000 points (0.45 s and 0.73 s at 1000 and 2000 points in 3-D) but ended in a
-worse optimum in every case tried, 8-D above all. Keep the restarts.
+With 5 starts the log-likelihood fvGP reached was higher than GPyTorch's in every row, by 0.7 to 27.
 
-Peak memory on the card at 10000 points: 0.92 GB against 4.8 GB. Training 20000 points: 38 to 44 s, 2.6 GB.
+The training stops once an iteration in logarithmic coordinates improves the likelihood by less than 10 times its
+estimated rounding error (`GPMarginalLikelihood.evaluation_error`). Without this rule the line searches at the end
+compared rounding errors: 95 evaluations instead of 43 in float64 (n = 1500, D = 3), 197 instead of 41 with a
+signal-to-noise ratio of 1e8. With it: 41 and 63; the latter ends 0.5 below the optimum in log-likelihood.
+
+Peak memory on the card at 10000 points: 0.92 GB against 4.8 GB. At 20000 points: 2.6 GB.
 Predicting 2000 points, mean and variance, at 10000 data points: 0.10 s (GPyTorch 0.5 s).
 
 ## Beyond 20000 points
@@ -92,7 +99,7 @@ gp = GP(x, y, **{**kw, "init_hyperparameters": h})
 
 - One seed per case, smooth synthetic functions, one type of card (T4). On a card with fast float64 the gain is
   smaller; not measured.
-- Below about 3000 points GPyTorch trains faster (with one start).
+- Below about 3000 points one evaluation is faster in GPyTorch, and in 8-D so is its training.
 - **A user kernel is computed on the CPU**: 13 s per evaluation at 10000 points, nearly all of it outside the
   factorization. Its signal-variance gradient is also less accurate at extreme signal-to-noise ratios.
 - The same code runs with cupy, but only torch was run on a card. Apple GPUs have no float64 and are not supported
