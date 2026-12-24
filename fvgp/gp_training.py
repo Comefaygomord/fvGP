@@ -695,7 +695,20 @@ class GPtraining:
         ``log_scale`` (see :py:func:`fvgp.gp_mcmc.resolve_log_scale`) optimizes over the
         logarithm of those hyperparameters: the same optima in better-scaled coordinates.
         For optimizers that need no Hessian, and without constraints.
+
+        Without it, ``L-BFGS-B`` without constraints goes on from the best result, once, in these
+        coordinates. The starts end when an iteration improves the
+        objective by less than the *fraction* ``tolerance`` -- 0.05 for a log-likelihood of 500 --
+        which, along a badly scaled hyperparameter, can be far from the optimum. Logarithmic
+        coordinates from the start would be faster, but their first long step can end in a poor
+        optimum, such as the one that takes everything for noise.
+
+        In logarithmic coordinates the gradient is the change of the objective per relative change of
+        a hyperparameter, whatever its unit. So ``L-BFGS-B`` stops there when no entry exceeds ``100 *
+        tolerance`` (``tolerance`` if a hyperparameter is not on that scale), or when an iteration improves
+        the objective by less than the fraction ``1e-5 * tolerance``.
         """
+        stop = dict(tol=tolerance, options={"maxiter": max_iter})
         logged = resolve_log_scale(log_scale, hyperparameter_bounds)
         if logged is not None:
             gradient, bounds = objective_function_gradient, hyperparameter_bounds
@@ -713,6 +726,10 @@ class GPtraining:
             def gradient_u(u):
                 theta = to_theta(u)
                 return np.where(logged, theta, 1.0) * gradient(theta)
+
+            if local_optimizer == "L-BFGS-B":
+                stop = dict(options={"maxiter": max_iter, "ftol": 1e-5 * tolerance,
+                                     "gtol": 100. * tolerance if np.all(logged) else tolerance})
         # A single local run is not reliable: on an 11-hyperparameter GP, 17 of 20 runs
         # from uniformly drawn starts stopped on a near-flat plateau (large length scales)
         # with a test error 6-10x too high. So the run is repeated from n_restarts - 1
@@ -762,10 +779,9 @@ class GPtraining:
                 OptimumEvaluation = minimize(
                     **problem,
                     method=local_optimizer,
-                    tol=tolerance,
                     callback=progress,
                     constraints=constraints,
-                    options={"maxiter": max_iter})
+                    **stop)
             if logged is not None: OptimumEvaluation["x"] = to_theta(OptimumEvaluation["x"])
             if OptimumEvaluation["success"]:
                 logger.debug(f"fvGP local optimization successfully concluded with result: "
@@ -774,7 +790,19 @@ class GPtraining:
                 logger.debug("fvGP local optimization not successful.")
             if best is None or OptimumEvaluation["fun"] < best["fun"]:
                 best = OptimumEvaluation
-        return best["x"], float(best["fun"])
+        x, f = best["x"], float(best["fun"])
+        polish = local_optimizer == "L-BFGS-B" and not constraints and logged is None and wide is not None
+        if polish and not (early_stop is not None and early_stop()):
+            if info: print("fvGP local optimization, continuing from the best result")
+            report = None if callback is None else \
+                (lambda x, f, start, iteration: callback(x, f, k, iteration))    # still part of the last start
+            polished = GPtraining.local_optimize(
+                objective_function, objective_function_gradient, objective_function_hessian, hyperparameter_bounds,
+                np.clip(x, hyperparameter_bounds[:, 0], hyperparameter_bounds[:, 1]), n_restarts=1,
+                tolerance=tolerance, max_iter=max_iter, log_scale="auto", info=info, callback=report,
+                early_stop=early_stop)
+            if polished[1] < f: x, f = polished
+        return x, f
 
     @staticmethod
     def adam_optimize(

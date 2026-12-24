@@ -15,6 +15,7 @@ import fvgp.gp_dense as gp_dense
 import fvgp.gp_lin_alg as gp_lin_alg
 import fvgp.kernels as kernels
 from fvgp import GP, sle
+from fvgp.gp_training import GPtraining
 
 TORCH_ON_CPU = {"GPU_engine": "torch", "GPU_device": "cpu"}
 
@@ -416,6 +417,35 @@ def test_local_optimization_in_log_coordinates():
                                        callback=lambda x, f, start, iteration: seen.append(x)) for log in ("auto", False)]
     assert np.all(np.array(seen) >= bounds[:, 0]) and np.all(np.array(seen) <= bounds[:, 1])
     np.testing.assert_allclose(found[0][0], found[1][0], rtol=1e-2)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 4])
+def test_local_training_reaches_the_optimum(seed):
+    # the first stopping criterion alone ends 6 to 104 below the optimum on these data, and logarithmic
+    # coordinates from the start end in the optimum where everything is noise
+    rng = np.random.default_rng(seed)
+    x = rng.random((150, 8))
+    y = 10 * np.sin(np.pi * x[:, 0] * x[:, 1]) + 20 * (x[:, 2] - .5) ** 2 + 5 * x[:, 3] + rng.normal(size=150)
+    gp = GP(x, y)
+    gp.train(n_restarts=1)
+    reached = gp.log_likelihood()
+    gp.train(n_restarts=1, tolerance=1e-7)
+    assert reached > gp.log_likelihood() - 0.1
+
+
+def test_the_final_local_run_reports_and_stops():
+    def f(x): return float(np.sum(np.log(x) ** 2))
+    def df(x): return 2 * np.log(x) / x
+    bounds, seen = np.array([[1e-2, 1e2]] * 2), []
+    def run(**kw):
+        seen.clear()
+        return GPtraining.local_optimize(f, df, None, bounds, np.array([50., 30.]), n_restarts=2,
+                                         callback=lambda x, f, start, iteration: seen.append((start, iteration)), **kw)
+    np.testing.assert_allclose(run()[0], 1., atol=1e-3)
+    assert sorted({start for start, _ in seen}) == [0, 1]
+    # stopped: no further start and no final run
+    run(early_stop=lambda: True)
+    assert {start for start, _ in seen} == {0} and len(seen) == 1
 
 
 # ---- appending and the posterior --------------------------------------------------------
