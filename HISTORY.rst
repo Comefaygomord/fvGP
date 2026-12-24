@@ -18,6 +18,9 @@ Changes
 * ``fvgp.sle.SLEKernel``: the sparse landmark embedding kernel in that form, for any distance
   measure, with functions to choose the landmarks. ``SLEKernel(neighbors=10)``, supports as wide
   as the data around them is thin, was the most accurate choice in dev/sle_landmarks.md.
+* ``fvgp.kernels.sle_kernel`` is deprecated (``FutureWarning``) and will be removed in 5.0.0. Use
+  ``SLEKernel(args["x_data"], nu=np.inf)``, the same kernel, with ``[amplitude, sqrt(length_scale / 2),
+  beta, radius]`` in place of ``[amplitude, radius, beta, length_scale]``.
 * A kernel with a method ``for_data(x)`` can follow the data: when it returns another kernel
   after an append, K is recomputed in full instead of augmented.
 * **Faster dense GPs, with the same results to about 1e-11.** The default kernel, the distance
