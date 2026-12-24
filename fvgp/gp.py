@@ -1159,11 +1159,16 @@ class GP:
                             " functions are customized")
         hyperparameter_bounds = np.zeros((self.index_set_dim + 1, 2))
         hyperparameter_bounds[0] = np.array([np.var(self.y_data) / 100., np.var(self.y_data) * 10.])
+        # In many dimensions some inputs usually matter little, and only a very long length scale turns them
+        # off: up to 16% less error from 300 points on in 8 to 30 dimensions (dev/length_scale_bounds.md). With few
+        # points it does not help, and the compactly supported kernel of gp2Scale would lose its sparsity.
+        D = self.input_set_dim
+        longest = 100. if D >= 8 and len(self.x_data) >= 10 * D and not self.data.gp2Scale else 10.
         for i in range(self.index_set_dim):
             # Kronecker mode: the last index dimension is the flat output index, not a column of x_data
             if self._kronecker and i == self.input_set_dim: range_xi = self.y_data.shape[1] - 1
             else: range_xi = np.max(self.x_data[:, i]) - np.min(self.x_data[:, i])
-            hyperparameter_bounds[i + 1] = np.array([range_xi / 100., range_xi * 10.])
+            hyperparameter_bounds[i + 1] = np.array([range_xi / 100., range_xi * longest])
         assert isinstance(hyperparameter_bounds, np.ndarray) and np.ndim(hyperparameter_bounds) == 2, \
             "hyperparameter_bounds must be a 2-d np.ndarray"
         return hyperparameter_bounds
