@@ -418,6 +418,11 @@ class MixedFactor:
         return rows
 
     # ---- corrected
+    @property
+    def likelihood_error(self):
+        """Standard error of the log-likelihood: half that of the mean of ``PROBES`` traces."""
+        return 0.5 * self.error / np.sqrt(PROBES)
+
     def _probes(self):
         """u = L^-T z, continued to the pivots such that (K + V) u is 0 there and S u elsewhere."""
         z = np.random.default_rng(0).integers(0, 2, (self.m, PROBES)) * 2.0 - 1.0

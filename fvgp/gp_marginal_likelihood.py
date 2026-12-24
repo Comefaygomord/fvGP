@@ -29,6 +29,7 @@ class GPMarginalLikelihood:
         # the last dense evaluation, kept only inside keep_last_evaluation()
         self._keep_evaluation = False
         self._last_evaluation = None
+        self._evaluation_error = 0.0
         self._pairs = None   # PairDistances of a small data set, likewise
 
     ##################################################################
@@ -250,7 +251,12 @@ class GPMarginalLikelihood:
             factor = DenseFactor.of_matrix(KV, self.compute_device, self.args, overwrite=self.default_kernel)
         return self._keep(hyperparameters, m, factor, factor.solve(y_mean).reshape(self.y_data.shape), factor.logdet())
 
+    def evaluation_error(self):
+        """Estimated error of the last dense log-likelihood: not zero only in mixed precision on the GPU."""
+        return self._evaluation_error
+
     def _keep(self, hyperparameters, m, factor, KVinvY, logdet):
+        self._evaluation_error = factor.likelihood_error if isinstance(factor, MixedFactor) else 0.0
         evaluation = SimpleNamespace(hyperparameters=np.array(hyperparameters), m=m, factor=factor, KVinvY=KVinvY,
                                      logdet=logdet)
         if self._keep_evaluation: self._last_evaluation = evaluation
@@ -587,5 +593,6 @@ class GPMarginalLikelihood:
         if "_warm_start_KVinvY" not in self.__dict__:
             self._warm_start_KVinvY = None
         self._keep_evaluation, self._last_evaluation, self._pairs = False, None, None
+        self._evaluation_error = 0.0
 
 

@@ -1611,6 +1611,7 @@ class GP:
                   mcmc_log_scale=mcmc_log_scale,
                   n_restarts=n_restarts,
                   local_log_scale=local_log_scale,
+                  objective_error=None if user_provided_obj else self.marginal_likelihood.evaluation_error,
                   bo_args=bo_args,
                   local_optimizer=local_optimizer,
                   global_optimizer=global_optimizer,

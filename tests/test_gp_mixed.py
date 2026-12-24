@@ -7,6 +7,7 @@ import pytest
 
 from fvgp import GP, gp_mixed, kernels
 from fvgp.gp_mixed import DefaultKernelMatrix, HostMatrix, MixedDerivative, MixedFactor, NotAccurate
+from fvgp.gp_training import GPtraining
 
 pytest.importorskip("torch")
 ON_CPU = {"GPU_engine": "torch", "GPU_device": "cpu"}
@@ -137,6 +138,31 @@ def test_training_reaches_the_same_optimum_and_frees_the_gpu():
         assert ml.log_likelihood(gps[1].hyperparameters) == L
         assert np.array_equal(ml.neg_log_likelihood_gradient(gps[1].hyperparameters), g)
     assert gps[1].kv.mixed_factor is not None
+
+
+def test_training_stops_at_the_accuracy_of_the_likelihood():
+    """The objective is a parabola with rounding errors of 1e-3: below them a line search only wastes evaluations."""
+    evaluations = {}
+    for error in (None, lambda: 1e-3):
+        rng, count = np.random.default_rng(0), [0]
+
+        def objective(h):
+            count[0] += 1
+            return 100.0 + np.sum(np.log(h / 0.7) ** 2) + 1e-3 * rng.random()
+
+        x, _ = GPtraining.local_optimize(objective, lambda h: 2.0 * np.log(h / 0.7) / h, None,
+                                         np.array([[1e-3, 1e3]] * 3), np.array([5.0, 0.01, 30.0]), n_restarts=1,
+                                         log_scale="auto", objective_error=error)
+        evaluations[error is None] = count[0]
+        np.testing.assert_allclose(x, 0.7, rtol=0.1)
+    assert evaluations[False] <= evaluations[True]
+
+    x, y, _ = _data()
+    gp = GP(x, y, kernel_function="matern", compute_device="gpu", args=ON_CPU)
+    ml = gp.marginal_likelihood
+    assert ml.evaluation_error() == 0.0
+    ml.log_likelihood(gp.hyperparameters)
+    assert 0.0 < ml.evaluation_error() < 1e-2
 
 
 def test_float64_takes_over_where_float32_is_not_enough(monkeypatch):
