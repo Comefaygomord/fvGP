@@ -52,6 +52,12 @@ class GPposterior:
     def KV_cross_solve_product(self, k):
         return self.kv.cross_solve_product(k)
 
+    def device_posterior_mean(self, x_pred):
+        return self.kv.device_posterior_mean(x_pred)
+
+    def device_explained_variance(self, x_pred):
+        return self.kv.device_explained_variance(x_pred)
+
     def compute_new_KVinvY(self, KV, m, K=None, V=None, U=None):
         return self.kv.compute_new_KVinvY(KV, m, K=K, V=V, U=U)
 
@@ -73,6 +79,10 @@ class GPposterior:
         return self.kv.addKV(K, V)
 
     #####################################################
+    @property
+    def predicts_on_device(self):
+        return self.kv.predicts_on_device
+
     @property
     def args(self):
         return self.data.args
@@ -299,6 +309,10 @@ class GPposterior:
     def posterior_mean(self, x_pred, hyperparameters=None, x_out=None):
         x_out = self._outputs(x_out)
         self._perform_input_checks(x_pred)
+        if hyperparameters is None and self.predicts_on_device:
+            x_in = self._index_points(x_pred, x_out)
+            m = self.mean_columns(self.compute_mean(x_in, self.hyperparameters)) + self.device_posterior_mean(x_in)
+            return self._mean_result(x_pred, x_out, self._per_output(m, x_out))
         KVinvY, hyperparameters = self._KVinvY_and_hyperparameters(hyperparameters)
         if self.kronecker: m = self._kronecker_posterior_mean(x_pred, hyperparameters, KVinvY)
         else:
@@ -351,9 +365,13 @@ class GPposterior:
 
     def _posterior_covariance(self, x_in, variance_only, add_noise):
         """Posterior variances, and unless ``variance_only`` the covariance, at the index points ``x_in``."""
-        k = self.cross_covariance(x_in, self.hyperparameters)
+        on_device = variance_only and self.predicts_on_device
+        k = None if on_device else self.cross_covariance(x_in, self.hyperparameters)
         u = self.low_rank_factor(x_in, self.hyperparameters)
-        if variance_only:
+        if on_device:
+            S = None
+            v = self._prior_variances(x_in) - self.device_explained_variance(x_in)
+        elif variance_only:
             S = None
             v = self._prior_variances(x_in) - self._cross_solve_diagonal(k, u=u)
         else:
