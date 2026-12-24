@@ -5,6 +5,7 @@
 :maxdepth: 1
 
 choosing.md
+model_choice.md
 GP.md
 fvGP.md
 ggmp.md

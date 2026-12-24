@@ -67,7 +67,7 @@ GPBoost predicts faster: 1000 points in 0.02 s, against 0.3 to 0.4 s here, and i
   neighbors, lost the data, and got variances up to 10 times the prior's.
 - **Not adopted: VIF** (Vecchia plus inducing points, https://arxiv.org/abs/2507.05064). A prototype gained less than
   the exact mean and the smoother kernel, for more code and more hyperparameter-dependent parts.
-- **Not adopted: an automatic switch.** `GP` and `choose_gp` never pick a VecchiaGP.
+- **`GP` never switches to a VecchiaGP**; `choose_gp` does, above 5000 points (dev/model_choice.md).
 
 ## Limits
 
