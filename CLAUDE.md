@@ -283,6 +283,15 @@ The rule that keeps this working: **never ask numpy about the input set.** `np.n
 
 `posterior_mean_grad` / `d_kernel_dx` are the exception and are dense-in-N by construction: they do `np.array(x1)[:, direction] += eps`, which cannot work for object points. Derivatives with respect to a string are not meaningful, so that is correct-by-construction rather than a gap.
 
+### Default noise
+
+Without `noise_variances` and a noise function, `GPlikelihood._default_noise_function` applies. It has two forms, told apart by the length of the hyperparameter vector alone (`learns_noise(hps)`: `len(hps) == noise_index + 1`), so that every place that evaluates trial hyperparameters agrees without a flag:
+
+- **Learned (the default since the release after 4.11.1):** one variance for all points, the last hyperparameter, at `noise_index`. `GP.__init__` appends it, starting at the former constant, only if the user gave no `init_hyperparameters`, mean function or `kernel_function_grad` and the kernel's layout is known (`_default_kernel_size`: Matérn/Wendland, coregionalization, SLE). Bounds: `[1e-6, 1] * var(y)`, widened to contain the start.
+- **Constant `(0.01 * mean|y|)^2`,** the former default, recomputed from `y_data` on every update: whenever the vector has no entry for the noise. `train` with bounds (or a start) one entry short drops the entry, with a warning: older scripts keep their results.
+
+In `GP.__init__` read `self.data.y_data`, not `self.y_data`: gpCAM overrides that property with None until the GP exists.
+
 ### Prior mean shapes
 
 The default mean (`GPprior._default_mean_function`) is each task's average: per column, (N, k), whenever `y_data` has k > 1 columns (several GPs, or Kronecker outputs); for the Cartesian mode (`data.multi_task == "cartesian"`), whose transformed `y_data` is one column, each (point, task) pair gets its task's average (`_task_means`, task read per point from the last coordinate or the pair's second element; overall average for a task without observations), so the Cartesian and Kronecker defaults are the same model; otherwise a 1-d constant. `y_data` is always 2-d in storage: (N, 1) for a single-task GP and the Cartesian mode (after the transform), (N, k) for k right-hand sides, (n_x, n_out) in Kronecker mode. The mean function may return **(N,)**, shared by all columns, or **(N, k)**, one per column; `GPprior._check_mean` enforces exactly that in `_compute_prior` and on append (`ValueError` naming the mode). `GPprior.mean_columns(m)` is the single place where a mean meets 2-d data: a read-only `np.broadcast_to` view to (len(m), k). Every `y - m`, the posterior's `prior_mean + A`, and the mean terms of the gradient (`[:, component]`) and of `posterior_mean_grad` go through it; `self.m` itself keeps whatever shape the function returned (`_update_mean` concatenates along the points). The joint-prior and information-theoretic methods still flatten `m` and are single-output by construction.

@@ -9,6 +9,13 @@ Unreleased
 Changes
 ~~~~~~~
 
+* **The noise is learned by default.** A ``GP`` that gets neither ``noise_variances`` nor a noise function,
+  mean function or ``init_hyperparameters``, and uses a kernel of fvGP's choice, has one more
+  hyperparameter, the last one: the noise variance of all points. Before, it was fixed at
+  ``(0.01 * mean(|y_data|))**2``, which is where it now starts. **Results of such scripts change** and
+  ``hyperparameters`` is one entry longer. Bounds or initial hyperparameters without an entry for the noise
+  keep the fixed noise and the former results, with a warning.
+
 * **Solves and log-determinants on the cluster: ``linalg_mode="distributedCG"``** for gp2Scale. So
   far the workers evaluated the kernel, but K was collected and solved with on the client. In this
   mode K stays on the workers in strips of rows, and preconditioned conjugate gradients and the
