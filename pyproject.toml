@@ -53,7 +53,10 @@ docs = ['sphinx', 'pydata-sphinx-theme>=0.15', 'myst-parser', 'myst-nb', 'sphinx
 # build from source outside their wheel coverage. The suite skips the preconditioner
 # tests that need them rather than failing, so a build failure costs coverage, not a
 # green run -- see the `preconditioners` extra to install them deliberately.
-tests = ['pytest', 'codecov', 'pytest-cov', 'torch', 'imate']
+tests = ['pytest', 'codecov', 'pytest-cov', 'torch', 'imate', "pymetis; sys_platform != 'win32'"]
+# Nested dissection for linalg_mode='sparseLU': 2-3 times faster on large problems. No Windows
+# wheels; without it fvGP orders by minimum degree.
+fast = ['pymetis']
 preconditioners = ['pyamg', 'ilupp']
 plotting = ['matplotlib', 'plotly', 'notebook']
 

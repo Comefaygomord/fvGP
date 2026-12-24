@@ -3959,8 +3959,8 @@ def test_marginal_likelihood_reports_linalg_and_gradient_failures():
     def boom(*a, **k):
         raise RuntimeError("factorization exploded")
 
-    original = ml.compute_new_KVlogdet_KVinvY
-    ml.compute_new_KVlogdet_KVinvY = boom
+    original = ml._evaluate_dense
+    ml._evaluate_dense = boom
     try:
         ml.log_likelihood(hyperparameters=hps * 1.1)
     except Exception as e:
@@ -3968,10 +3968,10 @@ def test_marginal_likelihood_reports_linalg_and_gradient_failures():
     else:
         raise AssertionError("a linalg failure must be reported with its hyperparameters")
     finally:
-        ml.compute_new_KVlogdet_KVinvY = original
+        ml._evaluate_dense = original
 
-    original_dk = ml.dk_dh
-    ml.dk_dh = boom
+    original_dk = ml.hyperparameter_gradient
+    ml.hyperparameter_gradient = boom
     try:
         ml.neg_log_likelihood_gradient(hyperparameters=hps)
     except Exception as e:
@@ -3979,7 +3979,7 @@ def test_marginal_likelihood_reports_linalg_and_gradient_failures():
     else:
         raise AssertionError("a kernel-gradient failure must be reported")
     finally:
-        ml.dk_dh = original_dk
+        ml.hyperparameter_gradient = original_dk
 
 
 def test_marginal_likelihood_unpickles_without_a_warm_start_slot():

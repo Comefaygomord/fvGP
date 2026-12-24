@@ -125,6 +125,7 @@ class GPkv:
         self.KV = None
         self.Chol_factor = None
         self.LU_factor = None
+        self.LU_ordering = None   # the elimination order of the last sparse factorization, for the next
         self.logdet_KV = None
         self.custom_obj = None
         self.cached_solve = None
@@ -572,7 +573,7 @@ class GPkv:
             self.KV = KV
         elif self.mode == "sparseLU":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            self.LU_factor = calculate_sparse_LU_factor(KV, args=self.args)
+            self.LU_factor = self._sparse_LU(KV)
         elif self.mode == "sparseMINRESpre":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
             self.KV = KV
@@ -595,14 +596,14 @@ class GPkv:
             if len(KV) <= len(self.Chol_factor):
                 res = calculate_Chol_factor(KV, compute_device=self.compute_device, args=self.args)
             else:
-                res = update_Chol_factor(self.Chol_factor, KV, compute_device="cpu", args=self.args)
+                res = update_Chol_factor(self.Chol_factor, KV, compute_device=self.compute_device, args=self.args)
             self.Chol_factor = res
         elif self.mode == "CholInv":
             if issparse(KV): KV = KV.toarray()
             if len(KV) <= len(self.Chol_factor):
                 res = calculate_Chol_factor(KV, compute_device=self.compute_device, args=self.args)
             else:
-                res = update_Chol_factor(self.Chol_factor, KV, compute_device="cpu", args=self.args)
+                res = update_Chol_factor(self.Chol_factor, KV, compute_device=self.compute_device, args=self.args)
             self.Chol_factor = res
             self.KVinv = calculate_inv_from_chol(self.Chol_factor, compute_device=self.compute_device, args=self.args)
         elif self.mode == "Inv":
@@ -620,7 +621,7 @@ class GPkv:
             self.KV = KV
         elif self.mode == "sparseLU":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            self.LU_factor = calculate_sparse_LU_factor(KV, args=self.args)
+            self.LU_factor = self._sparse_LU(KV)
         elif self.mode == "sparseMINRESpre":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
             self.KV = KV
@@ -685,7 +686,7 @@ class GPkv:
             KVinvY = calculate_inv(KV, compute_device=self.compute_device, args=self.args) @ y_mean
         elif mode == "sparseLU":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            LU_factor = calculate_sparse_LU_factor(KV, args=self.args)
+            LU_factor = self._sparse_LU(KV)
             KVinvY = calculate_LU_solve(LU_factor, y_mean, args=self.args)
         elif mode == "sparseCG":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
@@ -717,6 +718,20 @@ class GPkv:
         if self.mode == "sparseCGpre" and M is not None:
             return calculate_sparse_conj_grad(KV, y_mean, M=M, x0=x0, args=self.args)
         return calculate_sparse_minres(KV, y_mean, M=M, x0=x0, args=self.args)
+
+    def _sparse_LU(self, KV):
+        """The sparse factorization, with the last elimination order where that still fits: finding
+        one takes about as long as the factorization, and the pattern changes little in training."""
+        LU = calculate_sparse_LU_factor(KV, args=self.args, ordering=self.LU_ordering)
+        self.LU_ordering = LU.ordering
+        return LU
+
+    def cross_solve_diagonal(self, k):
+        """diag(k^T (K+V)^-1 k); in "Chol" mode with half the work of a full solve."""
+        if self.mode == "Chol" and self.split_factor is None:
+            return calculate_Chol_quadratic_diagonal(self.Chol_factor, k, compute_device=self.compute_device,
+                                                     args=self.args)
+        return np.einsum('ij,ij->j', k, np.asarray(self.solve(k)))
 
     def _random_logdet(self, KV):
         """Stochastic-Lanczos log-determinant, recording the estimator's own variance.
@@ -774,7 +789,7 @@ class GPkv:
             KVlogdet = calculate_logdet(KV, compute_device=self.compute_device, args=self.args)
         elif mode == "sparseLU":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            LU_factor = calculate_sparse_LU_factor(KV, args=self.args)
+            LU_factor = self._sparse_LU(KV)
             KVinvY = calculate_LU_solve(LU_factor, y_mean, args=self.args)
             KVlogdet = calculate_LU_logdet(LU_factor, args=self.args)
         elif mode == "sparseCG":
@@ -916,6 +931,7 @@ class GPkv:
             KV=self.KV,
             Chol_factor=self.Chol_factor,
             LU_factor=self.LU_factor,
+            LU_ordering=self.LU_ordering,
             KVinvY=self.KVinvY,
             cached_solve=self.cached_solve,
             cached_precond=self.cached_precond,
@@ -960,6 +976,7 @@ class GPkv:
             ("Preconditioner_fingerprint", None),
             ("Warm_start_fingerprint", None),
             ("Settled_steps", 0),
+            ("LU_ordering", None),
         ):
             if attr not in self.__dict__:
                 setattr(self, attr, default)
