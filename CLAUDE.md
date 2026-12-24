@@ -283,6 +283,8 @@ Result objects (frozen dataclasses with `Mapping` access under the old keys) wer
 
 ### Extension modules
 
+- **[grid_gp.py](fvgp/grid_gp.py)** — `GridGP`, a separate class for millions of points in 2-D: Matérn ν = 1 as a Gaussian Markov random field on a grid, data reduced to sums (`_Sums`), batched nested dissection (`_Dissection`, `_Factor`). BLAS runs on one thread there (`threadpool_limits`) and the module's own pool does the parallel work: numpy's and scipy's BLAS pools fight otherwise (4x slower than one thread). Measurements and limits in dev/million_points_2d.md.
+
 - **[ggmp.py](fvgp/ggmp.py)** — `GGMP` (Gaussian GP for Gaussian Mixture data): fits K GMM components per station, each backed by its own `GP`; intended for distributional regression. Written by Vardaan Tekriwal. Excluded from the test suite (`# pragma: no cover`).
 - **[deep_kernel_network.py](fvgp/deep_kernel_network.py)** — `Network` (PyTorch `nn.Module`): a 3-layer ReLU network used as a feature extractor for deep kernel learning. Excluded from the test suite (`# pragma: no cover`).
 

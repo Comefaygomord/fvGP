@@ -9,6 +9,10 @@ Unreleased
 Changes
 ~~~~~~~
 
+* **Millions of points in 2-D on one computer: fvgp.grid_gp.GridGP.** A separate class with a Matern kernel of
+  smoothness 1, whose precision matrix on a grid is sparse. The data are read once; every likelihood with its
+  exact gradient then costs the same for any number of points. One million points train in 21 s on 4 cores,
+  with 1.4 GB of memory (dev/million_points_2d.md). New dependency: ``threadpoolctl``.
 * **Split kernels, K = S + U U^T, with S sparse and U of low rank** -- kernels that are dense
   but become sparse once a low-rank far field is taken out. A kernel object that returns S when
   called and has the methods ``low_rank_factor(x, hps)`` (U) and ``full(x1, x2, hps)`` (the
