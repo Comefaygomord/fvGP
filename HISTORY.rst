@@ -9,6 +9,14 @@ Unreleased
 Changes
 ~~~~~~~
 
+* **Dense GPs on the GPU are several times faster and need a quarter of the memory, with the accuracy of
+  float64.** With ``compute_device="gpu"`` and at least 500 points, K + V is now factored in float32, except for
+  its largest part, and the results are corrected with a few products in float64 (``fvgp.gp_mixed``). On a Tesla T4
+  a likelihood with its gradient takes 0.7 s instead of 6.2 s at 10 000 points, and training needs 1 GB there
+  and 2.6 GB at 20 000 points. Where this is not accurate enough float64 takes over by itself;
+  ``args={"GPU_precision": "double"}`` always uses it. With the default kernel, K is no longer computed on the host
+  and predictions run on the GPU. Measurements in dev/gpu_mixed_precision.md.
+
 * **A benchmark, ``benchmarks/``.** One command compares versions of fvGP and gpCAM with each other and with
   scikit-learn, GPyTorch, BoTorch, GPBoost and Optuna over dimensions and sizes, for regression,
   optimization and mapping. See ``benchmarks/README.md``.
