@@ -8288,3 +8288,20 @@ def test_default_noise_gradients_of_older_pickles_are_bound():
         assert old.noise_index is None
         args = (x, np.ones(3)) + ((0,) if name.endswith("econ") else ())
         assert not np.any(old.noise_function_grad(*args))
+
+
+@pytest.mark.parametrize("dim, n, longest", [(8, 80, 100.), (8, 79, 10.), (7, 200, 10.), (20, 200, 100.)])
+def test_default_length_scale_bounds_are_wider_in_many_dimensions(dim, n, longest):
+    """An input that does not matter needs a very long length scale, given enough points to tell."""
+    x = np.random.default_rng(0).random((n, dim))
+    gp = GP(x, np.sin(3. * x[:, 0]))
+    assert np.allclose(gp._get_default_hyperparameter_bounds()[1:dim + 1],
+                       np.ptp(x, axis=0)[:, None] * np.array([0.01, longest]))
+
+
+def test_default_length_scale_bounds_of_gp2Scale_stay():
+    """A long length scale of the compactly supported kernel fills the sparse matrix."""
+    x = np.random.default_rng(0).random((100, 8))
+    gp = GP(x, np.sin(3. * x[:, 0]))
+    gp.data.gp2Scale = True
+    assert np.allclose(gp._get_default_hyperparameter_bounds()[1:9, 1], 10. * np.ptp(x, axis=0))
