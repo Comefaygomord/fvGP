@@ -40,9 +40,9 @@ Changes
   evaluating the zeros.
 * **The default kernel depends on the number of points**: ``kernel_function="auto"`` (or None)
   is the Matern kernel as before, but ``SLEKernel(neighbors=10)`` with ``linalg_mode="sparseLU"`` for
-  more than 10000 points in up to 3 dimensions when nothing else is customized, with a warning.
+  more than 15000 points in up to 3 dimensions when nothing else is customized, with a warning.
   ``"matern"`` and ``"sle"`` choose by name, ``args["sle_auto_min_points"]`` moves the switch. See
-  dev/sle_crossover.md: the switch is about time, not accuracy.
+  dev/sle_crossover.md: the switch is about time and memory, not accuracy.
 
 Bug fixes
 ~~~~~~~~~

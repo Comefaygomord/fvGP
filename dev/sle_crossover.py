@@ -1,6 +1,8 @@
 """From how many points on is SLE better than the default dense Matern kernel?
 
     python dev/sle_crossover.py time DIM N [N ...]        # one likelihood of each; nothing else running
+    python dev/sle_crossover.py step DIM N [N ...]        # likelihood + gradient, one training step
+    python dev/sle_crossover.py train DIM N [N ...]       # GP.train() with one start, and its steps
     python dev/sle_crossover.py accuracy [--seeds 2] [--out crossover.jsonl]
     python dev/sle_crossover.py table crossover.jsonl
 
@@ -12,7 +14,9 @@ The Matern kernel is trained on 1000 points. SLE is trained on up to 2000 and re
 import os
 import sys
 
-if "accuracy" in sys.argv: os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+# one thread per process for the accuracy runs, all cores for the timings; set before the import of
+# sle_landmark_benchmark, which would otherwise leave scipy's own OpenBLAS with one thread
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1" if "accuracy" in sys.argv else str(os.cpu_count()))
 import argparse  # noqa: E402
 import json  # noqa: E402
 import time  # noqa: E402
@@ -118,6 +122,39 @@ def timing(dim, sizes):
         print(json.dumps(dict(dim=dim, n=n, **seconds)), flush=True)
 
 
+def by_name(dim, sizes, full):
+    """The two kernels as GP builds them, on the 2 or 3 waves of a function of the first and last input."""
+    warnings.simplefilter("ignore")
+    rng = np.random.default_rng(0)
+    for n in sizes:
+        x = rng.uniform(size=(n, dim))
+        y = np.sin(8 * x[:, 0]) + np.cos(6 * x[:, -1]) + .1 * rng.standard_normal(n)
+        for name in ("sle", "matern"):
+            h = None if name == "sle" else np.r_[np.var(y), np.full(dim, .5)]
+            gp = GP(x, y, h, np.full(n, .01), kernel_function=name)
+            h, likelihood = gp.hyperparameters.copy(), gp.marginal_likelihood
+            # the largest radius, where training ends up: 50 nonzeros per row
+            if name == "sle": h[3] = gp._get_default_hyperparameter_bounds()[3, 1]
+            start = time.perf_counter()
+            likelihood.neg_log_likelihood(h)
+            middle = time.perf_counter()
+            likelihood.neg_log_likelihood_gradient(h)
+            row = dict(dim=dim, n=n, model=name, likelihood=round(middle - start, 3),
+                       gradient=round(time.perf_counter() - middle, 3))
+            if full:
+                steps, original = [0], likelihood.neg_log_likelihood_gradient
+
+                def counted(*args, **kwargs):
+                    steps[0] += 1
+                    return original(*args, **kwargs)
+                likelihood.neg_log_likelihood_gradient = counted
+                start = time.perf_counter()
+                gp.train(method="local", n_restarts=1)
+                row.update(train=round(time.perf_counter() - start, 1), steps=steps[0])
+            print(json.dumps(row), flush=True)
+            del gp, likelihood
+
+
 def table(results):
     for case in CASES:
         print(f"\n{case}: error / std, coverage (mean over seeds)")
@@ -131,12 +168,14 @@ def table(results):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("what", choices=("time", "accuracy", "table"))
+    parser.add_argument("what", choices=("time", "step", "train", "accuracy", "table"))
     parser.add_argument("arguments", nargs="*")
     parser.add_argument("--seeds", type=int, default=2)
     parser.add_argument("--out", default="crossover.jsonl")
     o = parser.parse_args()
     if o.what == "time": timing(int(o.arguments[0]), list(map(int, o.arguments[1:])))
+    elif o.what in ("step", "train"):
+        by_name(int(o.arguments[0]), list(map(int, o.arguments[1:])), o.what == "train")
     elif o.what == "table": table([json.loads(line) for line in open(o.arguments[0])])
     else:
         with ProcessPoolExecutor(os.cpu_count()) as pool:
