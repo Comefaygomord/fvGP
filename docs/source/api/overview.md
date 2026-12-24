@@ -7,6 +7,7 @@
 GP.md
 fvGP.md
 ggmp.md
+GridGP.md
 kernels.md
 gpMCMC.md
 logging.md
