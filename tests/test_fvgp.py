@@ -2483,6 +2483,43 @@ def test_random_logdet_is_unbiased_for_ill_conditioned_matrices():
     assert np.isfinite(calculate_random_logdet(KV, "cpu", args=one, info_out=info)) and info["variance"] is None
 
 
+def test_lanczos_eigh_survives_clustered_eigenvalues(monkeypatch):
+    """Lanczos matrices have eigenvalues equal to machine precision, on which LAPACK's stemr
+    fails with scipy 1.15 (Python 3.10)."""
+    from scipy.linalg import eigh_tridiagonal
+    from fvgp import gp_lin_alg
+
+    rng = np.random.default_rng(0)
+    runs = []
+    for _ in range(10):
+        spectrum = np.append(10 ** rng.uniform(-4, 1, 995), 10 ** rng.uniform(2, 4, 5))
+        v, previous, beta = np.sign(rng.normal(size=1000)) / np.sqrt(1000), np.zeros(1000), 0.0
+        a, b = [], []
+        for _ in range(300):
+            w = spectrum * v - beta * previous
+            a.append(v @ w)
+            w -= a[-1] * v
+            beta = np.linalg.norm(w)
+            b.append(beta)
+            previous, v = v, w / beta
+        runs.append((np.array(a), np.array(b[:-1])))
+
+    def check():
+        for a, b in runs:
+            values, vectors = gp_lin_alg.lanczos_eigh(a, b)
+            T = np.diag(a) + np.diag(b, 1) + np.diag(b, -1)
+            assert np.allclose(T @ vectors, vectors * values, atol=1e-8 * np.abs(values).max())
+
+    check()
+
+    def failing_stemr(a, b, lapack_driver='auto'):
+        if lapack_driver == 'auto': raise np.linalg.LinAlgError("stemr did not converge")
+        return eigh_tridiagonal(a, b, lapack_driver=lapack_driver)
+
+    monkeypatch.setattr(gp_lin_alg, "eigh_tridiagonal", failing_stemr)
+    check()
+
+
 def test_lanczos_bias_follows_the_matrix():
     from fvgp.gp_lin_alg import _lanczos_bias, _more_lanczos_bias, calculate_random_logdet
     pytest.importorskip("imate")

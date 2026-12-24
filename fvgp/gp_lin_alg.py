@@ -1634,6 +1634,20 @@ def _import_imate_logdet():
     return imate_logdet
 
 
+def lanczos_eigh(diagonal, offdiagonal):
+    """Eigenvalues and eigenvectors of the tridiagonal matrix of a Lanczos run.
+
+    Without reorthogonalization, Lanczos finds converged eigenvalues again and again, so the matrix
+    has clusters of eigenvalues equal to machine precision. LAPACK's ``stemr``, scipy's default and
+    the fastest, can fail on them (seen with scipy 1.15, not with 1.18); the QR iteration
+    ``stev`` does not depend on the gaps between eigenvalues.
+    """
+    try:
+        return eigh_tridiagonal(diagonal, offdiagonal)
+    except np.linalg.LinAlgError:
+        return eigh_tridiagonal(diagonal, offdiagonal, lapack_driver='stev')
+
+
 def _lanczos_log_quadrature(KV, degrees, num_probes):
     """Stochastic Lanczos quadrature of log|K+V| on ``num_probes`` new random probes, after each
     of the ascending ``degrees``, all from one Lanczos run.
@@ -1671,7 +1685,7 @@ def _lanczos_log_quadrature(KV, degrees, num_probes):
         a, b = np.array(diagonals), np.array(offdiagonals)
         samples = np.empty(num_probes)
         for j, m in enumerate(lengths):
-            values, vectors = eigh_tridiagonal(a[:m, j], b[:m - 1, j])
+            values, vectors = lanczos_eigh(a[:m, j], b[:m - 1, j])
             samples[j] = n * (vectors[0] ** 2 @ np.log(np.maximum(np.abs(values), 1e-300)))
         yield degree, samples, not active.any()
         if not active.any(): return
