@@ -9,10 +9,24 @@ Unreleased
 Changes
 ~~~~~~~
 
+* **Solves and log-determinants on the cluster: ``linalg_mode="distributedCG"``** for gp2Scale. So
+  far the workers evaluated the kernel, but K was collected and solved with on the client. In this
+  mode K stays on the workers in strips of rows, and preconditioned conjugate gradients and the
+  stochastic log-determinant run where the strips are; the client only holds vectors. Tested on
+  several dask processes on one machine, not yet on a cluster of several machines.
+  ``examples/cluster`` has a script and a SLURM job.
+* gp2Scale uses every worker of the dask cluster; some versions of dask list only five to
+  ``client.scheduler_info()``, which fvGP asked before.
+* The posterior covariance of an unpickled gp2Scale GP with the default kernel no longer raises a
+  ``TypeError``.
 * **Millions of points in 2-D on one computer: fvgp.grid_gp.GridGP.** A separate class with a Matern kernel of
   smoothness 1, whose precision matrix on a grid is sparse. The data are read once; every likelihood with its
   exact gradient then costs the same for any number of points. One million points train in 21 s on 4 cores,
   with 1.4 GB of memory (dev/million_points_2d.md). New dependency: ``threadpoolctl``.
+* ``fvgp.choose_gp(x, y)`` picks the class that suits the data: ``GridGP`` above 5000 points in 2-D with one
+  output, otherwise ``GP``. ``GP`` itself still never becomes a ``GridGP``; when it switches to the SLE kernel in
+  2-D, its warning now names ``GridGP``, which was faster and more accurate in every such comparison
+  (docs, "Which model?"). ``GridGP`` and ``choose_gp`` can be imported from ``fvgp``.
 * **Split kernels, K = S + U U^T, with S sparse and U of low rank** -- kernels that are dense
   but become sparse once a low-rank far field is taken out. A kernel object that returns S when
   called and has the methods ``low_rank_factor(x, hps)`` (U) and ``full(x1, x2, hps)`` (the
@@ -41,6 +55,19 @@ Changes
   includes this step. ``args["random_logdet_lanczos_degree"] = 20`` restores the former behavior.
   ``args["random_logdet_max_lanczos_degree"]`` (500) caps the degree, with a warning when it is not enough.
   Trained hyperparameters of gp2Scale GPs can change.
+* **Faster training.** With 1000 points or more, ``train(method="local")`` (the default) runs its restarts
+  on a random quarter of the data, and one more optimization on all the data starts at the best result, in
+  logarithmic coordinates and with a 100 times smaller tolerance. 10 to 20 likelihoods of all the data
+  replace 60 to 200. In 48 problems of 2 to 8 dimensions the log-likelihood was never more than 0.7 lower
+  and often higher. ``restart_on_subset=False`` restores the former way. Up to 1000 points the squared
+  distances between points are kept during training, and a likelihood with its gradient takes half the time.
+* **Posterior variances** (``variance_only=True``) no longer build the whole covariance of the prediction
+  points. Appending copies K and its factor on several threads and never forms K + V, in half the time.
+  Matrix products next to a Cholesky solve use scipy's BLAS, because the threads of numpy's own BLAS
+  and those of scipy's slow each other down.
+* **Large SLE GPs**: the searches that set the default bounds of the radius no longer build matrices that
+  are nearly full. The same bounds come out 4 times faster for 10000 points, and 50000 points, which ran
+  out of 15 GB of memory, need 1 GB.
 * **Faster** ``linalg_mode="sparseLU"``: the factorization uses that K + V is symmetric and positive
   definite, and an elimination order made for that, by METIS if ``pymetis`` is installed
   (``pip install fvgp[fast]``) and by minimum degree otherwise. ``args["sparse_LU_ordering"]`` selects

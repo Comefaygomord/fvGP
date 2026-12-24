@@ -3,7 +3,7 @@
 A Gaussian process for millions of points in two dimensions, on an ordinary computer.
 
 ```python
-from fvgp.grid_gp import GridGP
+from fvgp import GridGP
 
 gp = GridGP(x_data, y_data)          # x_data: (n, 2)
 gp.train()
@@ -13,5 +13,5 @@ variance = gp.posterior_covariance(x_pred, variance_only=True)["v(x)"]
 
 ```{eval-rst}
 .. automodule:: fvgp.grid_gp
-    :members: GridGP, matern1, grid_sizes
+    :members: GridGP, choose_gp, matern1, grid_sizes
 ```

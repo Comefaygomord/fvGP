@@ -49,6 +49,9 @@ class GPposterior:
     def KV_cross_solve_diagonal(self, k):
         return self.kv.cross_solve_diagonal(k)
 
+    def KV_cross_solve_product(self, k):
+        return self.kv.cross_solve_product(k)
+
     def compute_new_KVinvY(self, KV, m, K=None, V=None, U=None):
         return self.kv.compute_new_KVinvY(KV, m, K=K, V=V, U=U)
 
@@ -159,7 +162,7 @@ class GPposterior:
         for is being thrown away here.
         """
         if self.U is not None: return self._dense(self.K) + self.U @ self.U.T
-        if not issparse(self.K): return self.K
+        if isinstance(self.K, np.ndarray): return self.K
         warnings.warn(
             "This method assembles a joint covariance over data and prediction points, "
             "which is dense in the number of data points. Under gp2Scale that discards "
@@ -170,7 +173,7 @@ class GPposterior:
     def _cross_chunk(self, k, u, start, end):
         """Columns of k(x_data, x_pred), dense: of k itself, or of s + U u^T for a split kernel."""
         chunk = self._dense(k[:, start:end])
-        return chunk if u is None else chunk + self.U @ u[start:end].T
+        return chunk if u is None else chunk + dense_product(self.U, u[start:end].T)
 
     def _cross_solve_product(self, k, chunk_size=None, u=None):
         """``k.T @ KV^-1 @ k``, evaluated in column chunks.
@@ -184,12 +187,13 @@ class GPposterior:
         n_pred = k.shape[1]
         if chunk_size is None: chunk_size = n_pred if not self.gp2Scale else self.batch_size
         chunk_size = max(1, min(int(chunk_size), n_pred))
+        if chunk_size == n_pred and u is None and not issparse(k): return self.KV_cross_solve_product(k)
         product = np.empty((n_pred, n_pred))
         for start in range(0, n_pred, chunk_size):
             end = min(start + chunk_size, n_pred)
             solved = np.asarray(self.KVsolve(self._cross_chunk(k, u, start, end)))
-            product[:, start:end] = np.asarray(k.T @ solved)
-            if u is not None: product[:, start:end] += u @ (self.U.T @ solved)
+            product[:, start:end] = np.asarray(dense_product(k.T, solved))
+            if u is not None: product[:, start:end] += dense_product(u, dense_product(self.U.T, solved))
         return product
 
     def _cross_solve_diagonal(self, k, chunk_size=None, u=None):
@@ -302,12 +306,12 @@ class GPposterior:
             # Sparse under gp2Scale, and it stays sparse: the product with KVinvY is the whole
             # use of k here, so the posterior mean never materializes an (N x n_pred) array.
             k = self.cross_covariance(x_in, hyperparameters)
-            m = self.mean_columns(self.compute_mean(x_in, hyperparameters)) + np.asarray(k.T @ KVinvY)
+            m = self.mean_columns(self.compute_mean(x_in, hyperparameters)) + np.asarray(dense_product(k.T, KVinvY))
             u = self.low_rank_factor(x_in, hyperparameters)
             if u is not None:
                 U = self.U if hyperparameters is self.hyperparameters else \
                     self.low_rank_factor(self.x_data, hyperparameters)
-                m = m + u @ (U.T @ KVinvY)
+                m = m + dense_product(u, dense_product(U.T, KVinvY))
         return self._mean_result(x_pred, x_out, self._per_output(m, x_out))
 
     def posterior_mean_grad(self, x_pred, hyperparameters=None, x_out=None, direction=None, component=None):
@@ -349,13 +353,11 @@ class GPposterior:
         """Posterior variances, and unless ``variance_only`` the covariance, at the index points ``x_in``."""
         k = self.cross_covariance(x_in, self.hyperparameters)
         u = self.low_rank_factor(x_in, self.hyperparameters)
-        # the variances need only the diagonal, so a sparse kk stays sparse there
-        kk = self.compute_covariances(x_in, x_in, self.hyperparameters, dense=not variance_only)
         if variance_only:
             S = None
-            v = kk.diagonal() - self._cross_solve_diagonal(k, u=u)
+            v = self._prior_variances(x_in) - self._cross_solve_diagonal(k, u=u)
         else:
-            S = kk - self._cross_solve_product(k, u=u)
+            S = self.compute_covariances(x_in, x_in, self.hyperparameters) - self._cross_solve_product(k, u=u)
             v = np.array(np.diag(S))
         if np.any(v < -0.0001):
             warnings.warn(
@@ -371,6 +373,15 @@ class GPposterior:
             if S is not None: np.fill_diagonal(S, v)
         if add_noise: v, S = self.add_noise(x_in, v, S)
         return v, S
+
+    def _prior_variances(self, x_in):
+        """The diagonal of k(x_in, x_in), from square blocks along it: the time and memory of the whole
+        matrix grow with the square of the number of points. A split kernel builds search trees over its
+        landmarks and a gp2Scale kernel over the points in every call, which larger blocks spread."""
+        size = 1024 if self.U is not None or self.gp2Scale else 64
+        blocks = (x_in[i:i + size] for i in range(0, len(x_in), size))
+        return np.concatenate([self.compute_covariances(b, b, self.hyperparameters, dense=False).diagonal()
+                               for b in blocks])
 
     def _output_indices(self, x_out):
         """x_out as integer output indices, the only output coordinates the Kronecker and
