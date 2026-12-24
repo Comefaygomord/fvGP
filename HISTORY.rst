@@ -23,9 +23,17 @@ Changes
 * A kernel with a method ``for_data(x)`` can follow the data: when it returns another kernel
   after an append, K is recomputed in full instead of augmented.
 
+* **The default kernel depends on the number of points**: ``kernel_function="auto"`` (or None)
+  is the Matern kernel as before, but ``SLEKernel(neighbors=10)`` with ``linalg_mode="sparseLU"`` for
+  more than 10000 points in up to 3 dimensions when nothing else is customized, with a warning.
+  ``"matern"`` and ``"sle"`` choose by name, ``args["sle_auto_min_points"]`` moves the switch. See
+  dev/sle_crossover.md: the switch is about time, not accuracy.
+
 Bug fixes
 ~~~~~~~~~
 
+* A GP with ``linalg_mode="sparseLU"`` could not be copied or pickled, which also broke gpCAM's
+  ``ask(n > 1)``.
 * Appending data to a GP without gp2Scale whose kernel returns sparse matrices raised a
   ``ValueError``.
 

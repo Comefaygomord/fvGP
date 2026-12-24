@@ -1,4 +1,5 @@
 """The SLE kernel split K = S + U U^T, against dense computations with the same kernel."""
+import copy
 import pickle
 
 import numpy as np
@@ -336,3 +337,59 @@ def test_adapted_supports_under_gp2Scale(client, distribution):  # noqa: F811
     gp, reference = _pair(x, y, SLEKernel("all", neighbors=5), h, gp2Scale=True, dask_client=client,
                           gp2Scale_batch_size=50, gp2Scale_distribution=distribution, linalg_mode="sparseLU")
     _assert_same(gp, reference, x_pred, h)
+
+
+# ---- choosing the kernel by name -----------------------------------------------------------
+def _is_sle(gp): return isinstance(gp.prior.kernel, SLEKernel)
+
+
+def test_auto_switches_to_sle_above_the_limit():
+    x = np.random.default_rng(0).uniform(size=(150, 2))
+    y, noise, args = np.sin(5 * x[:, 0]), np.full(150, NOISE), {"sle_auto_min_points": 149}
+    for kernel in (None, "auto"):
+        with pytest.warns(UserWarning, match="sparse SLE kernel"):
+            gp = GP(x, y, noise_variances=noise, kernel_function=kernel, args=dict(args))
+        assert _is_sle(gp) and gp.kv.mode == "sparseLU" and gp.K.nnz <= 60 * 150
+    before = gp.log_likelihood()
+    gp.train(method="local", n_restarts=1, max_iter=3)
+    assert gp.log_likelihood() > before
+    # everything that keeps the Matern kernel
+    for changes in (dict(args={"sle_auto_min_points": 150}), dict(kernel_function="matern"), dict(args={}),
+                    dict(linalg_mode="Chol"), dict(init_hyperparameters=np.ones(3))):
+        assert not _is_sle(GP(x, y, **{**dict(noise_variances=noise, args=dict(args)), **changes}))
+    x4 = np.random.default_rng(0).uniform(size=(150, 4))
+    assert not _is_sle(GP(x4, y, noise_variances=noise, args=dict(args)))
+    assert not _is_sle(GP(x, np.column_stack([y, y]), noise_variances=np.full((150, 2), NOISE), args=dict(args),
+                          multi_task_mode="cartesian"))
+
+
+def test_sle_by_name(client):  # noqa: F811
+    x = np.random.default_rng(0).uniform(size=(150, 4))
+    y, noise = np.column_stack([np.sin(5 * x[:, 0]), x[:, 1]]), np.full(150, NOISE)
+    gp = GP(x, y, noise_variances=noise, kernel_function="sle")
+    h = gp.hyperparameters
+    _assert_same(gp, GP(x, y, h, noise, kernel_function=gp.prior.kernel.full), x[:3] + 0.01, h)
+    assert GP(x, y, h, noise, kernel_function="sle", linalg_mode="Chol").kv.mode == "Chol"
+    large = GP(x, y[:, 0], noise_variances=noise, kernel_function="sle", gp2Scale=True, dask_client=client)
+    assert _is_sle(large) and large.kv.mode == "sparseLU"
+    with pytest.raises(ValueError, match="gp2Scale"): GP(x, y, kernel_function="matern", gp2Scale=True)
+    with pytest.raises(ValueError, match="distance"): GP(["a", "b"], np.ones(2), np.ones(4), kernel_function="sle")
+
+
+@pytest.mark.parametrize("ard", [False, True])
+def test_bounds_for_a_number_of_nonzeros(ard):
+    x, y, _ = _clustered(2, 600)
+    kernel = SLEKernel(neighbors=5, ard=ard).for_data(x)
+    bounds = kernel.hyperparameter_bounds(x, y, per_row=30)
+    assert 25 < kernel(x, x, bounds[:, 1]).nnz / len(x) < 36
+    assert np.all(bounds[:, 0] < bounds[:, 1])
+
+
+def test_copies_of_a_sparse_LU_gp_work():
+    x, y, x_pred, kernel, h = _problem(2)
+    gp, _ = _pair(x, y, kernel, h, linalg_mode="sparseLU")
+    for other in (copy.deepcopy(gp), pickle.loads(pickle.dumps(gp))):
+        assert np.allclose(other.posterior_covariance(x_pred)["S"], gp.posterior_covariance(x_pred)["S"], atol=1e-10)
+        assert np.isclose(other.kv.logdet(), gp.kv.logdet())
+        other.update_gp_data(x_pred[:2], np.zeros(2), noise_variances_new=np.full(2, NOISE))
+        assert len(other.x_data) == len(x) + 2 and len(gp.x_data) == len(x)

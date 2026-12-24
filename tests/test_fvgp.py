@@ -4051,11 +4051,11 @@ def test_prior_rejects_bad_kernel_and_space_combinations():
     else:
         raise AssertionError("a non-Euclidean space without a kernel must be rejected")
 
-    # a non-callable, non-None kernel is not a kernel
+    # a name other than "auto", "matern" and "sle" is not a kernel
     xx = np.random.rand(10, 2)
     yy = np.sin(np.linalg.norm(xx, axis=1))
     try:
-        GP(xx, yy, np.array([1., 1., 1.]), kernel_function="matern")
+        GP(xx, yy, np.array([1., 1., 1.]), kernel_function="no such kernel")
     except Exception as e:
         assert "wrong format in kernel_function" in str(e) or "No valid kernel" in str(e)
     else:
