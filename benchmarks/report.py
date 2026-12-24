@@ -75,14 +75,14 @@ class Page:
         for (m, env), v in by.items():
             f, ok = np.array([a for _, a in v]), [r for r, _ in v if r["status"] == "ok"]
             def median(k): return np.median([r[k] for r in ok if k in r]) if any(k in r for r in ok) else np.nan
-            lines.append((-np.mean(f <= 1.1), np.median(f), [
+            lines.append((len(v), -np.mean(f <= 1.1), np.median(f), [
                 self.label(m, env), f"{100 * np.mean(f <= 1.1):.0f} %", number(np.median(f)),
                 "–" if np.isnan(median("cover95")) else f"{100 * median('cover95'):.0f} %", number(median("crps")),
                 f"{len(ok)}/{len(v)}", f"{max((r['n'] for r in ok), default=0):,}".replace(",", " "),
                 f"{max((r['mem_gb'] for r in ok), default=0):.1f} Go"]))
         self.table(["Modèle", "À moins de 10 % du meilleur", "Erreur médiane / meilleure", "Couverture à 95 %",
                     "CRPS médian", "Réussis", "Plus grand n réussi", "Mémoire max."],
-                   [c for *_, c in sorted(lines, key=lambda a: a[:2])])
+                   [c for *_, c in sorted(lines, key=lambda a: (2 * a[0] < max(b[0] for b in lines), *a[1:3]))])
 
     def label(self, m, env):
         note = METHODS.get(m, {}).get("note", "")
@@ -107,7 +107,8 @@ class Page:
         out = '<div class="scroll"><table class="map"><thead><tr><th rowspan="2">Modèle</th>' + \
             "".join(f'<th colspan="{k}">{g}</th>' for g, k in groups) + "</tr><tr>" + \
             "".join(f"<th>n = {n:,}</th>".replace(",", " ") for _, n in columns) + "</tr></thead><tbody>"
-        order = sorted(methods, key=lambda k: (np.median(methods[k]), np.mean(np.isinf(methods[k]))))
+        most = max(map(len, methods.values()))      # what ran on few of the problems comes last
+        order = sorted(methods, key=lambda k: (2 * len(methods[k]) < most, np.median(methods[k]), np.mean(np.isinf(methods[k]))))
         for k in order:
             out += f"<tr><td>{self.label(*k)}</td>"
             for c in columns:
@@ -157,7 +158,7 @@ class Page:
             if np.log10(f) <= top:
                 s += f'<line class="grid" x1="{L}" x2="{W - R}" y1="{Y(f):.1f}" y2="{Y(f):.1f}"/><text class="tick" x="{L - 6}" y="{Y(f) + 4:.1f}" text-anchor="end">× {f:g}</text>'.replace(".5<", ",5<")
         for k in range(int(x0), int(x1) + 1):
-            s += f'<text class="tick" x="{X(10. ** k):.1f}" y="{H - B + 16}" text-anchor="middle">{10. ** k:g} s</text>'.replace("0.", "0,")
+            s += f'<text class="tick" x="{X(10. ** k):.1f}" y="{H - B + 16}" text-anchor="middle">{f"{10. ** k:g}".replace(".", ",")} s</text>'
         s += f'<text class="tick" x="{(L + W - R) / 2}" y="{H - 6}" text-anchor="middle">temps d\'entraînement</text>'
         placed = []     # labels move up until they are free of the others
         for t, f, true, m in sorted(points, key=lambda p: -Y(p[1])):
