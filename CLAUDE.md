@@ -30,6 +30,9 @@ flake8 fvgp tests
 
 # Build docs
 make docs
+
+# Compare versions with each other and with other libraries (benchmarks/README.md)
+python benchmarks/bench.py run --profile quick
 ```
 
 There is no `setup.py` (build backend is hatchling + hatch-vcs, version written to [fvgp/_version.py](fvgp/_version.py)), so the `test`, `coverage`, `install`, and `dist` Makefile targets and `tox.ini` are stale — only `make docs` / `make lint` work. Use `pytest` and `hatch build` directly.
