@@ -21,7 +21,7 @@ fvGP holds the world record for exact large-scale Gaussian Processes!
 
 ## Which model?
 
-`fvgp.choose_gp(x, y)` picks one that suits the data: `GridGP` for more than 5 000 points in two dimensions (a million train in under a minute on a PC), otherwise `GP`, dense or sparse. For many points in three or more dimensions there is `fvgp.VecchiaGP`: 20 000 points in 10 dimensions train in seconds. [When to use what](docs/source/api/choosing.md).
+`fvgp.choose_gp(x, y)` picks one that suits the data, by the number of points and by comparing predictions: the dense `GP` up to 5 000 points, `VecchiaGP` above (20 000 points in 10 dimensions train in seconds), `GridGP` for hundreds of thousands of points and more in two dimensions. `choose_gp(x, y, model="vecchia")` picks by hand. [When to use what](docs/source/api/choosing.md).
 
 ## Credits
 

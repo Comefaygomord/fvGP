@@ -133,7 +133,7 @@ class GP:
         multi-task mode are not used, and it is decided once, at construction.
         ``args["sle_auto_min_points"]`` changes the number of points (``np.inf``: never).
         In two dimensions :py:class:`fvgp.GridGP` is the better choice for such data;
-        :py:func:`fvgp.choose_gp` picks between the two classes.
+        :py:func:`fvgp.choose_gp` picks among all classes.
         ``"matern"`` never switches. ``"sle"`` is :py:class:`fvgp.sle.SLEKernel` with ``neighbors=10`` and
         ``linalg_mode="sparseLU"``, whatever the number of points: faster on large data, but less
         accurate than the Matern kernel on smooth functions. Its hyperparameters are
@@ -897,8 +897,8 @@ class GP:
                           "kernel. It is faster but can be less accurate, above all for smooth functions, where a "
                           "Matern GP on a few thousand of the points may do better. kernel_function='matern' keeps "
                           "the Matern kernel, args={'sle_auto_min_points': n} moves the switch."
-                          + (" In two dimensions fvgp.GridGP is much faster and usually more accurate; "
-                             "fvgp.choose_gp takes it by itself." if np.shape(x)[1] == 2 else ""))
+                          + (" In two dimensions fvgp.GridGP is much faster and usually more accurate."
+                             if np.shape(x)[1] == 2 else "") + " fvgp.choose_gp picks the model by itself.")
         elif kernel == "matern": return None, hyperparameters, linalg_mode
         kernel = sle.SLEKernel(neighbors=10)
         if hyperparameters is None:

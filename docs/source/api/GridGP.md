@@ -13,5 +13,5 @@ variance = gp.posterior_covariance(x_pred, variance_only=True)["v(x)"]
 
 ```{eval-rst}
 .. automodule:: fvgp.grid_gp
-    :members: GridGP, choose_gp, matern1, grid_sizes
+    :members: GridGP, matern1, grid_sizes
 ```

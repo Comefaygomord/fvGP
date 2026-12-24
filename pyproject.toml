@@ -17,6 +17,7 @@ dependencies = [
     "distributed >= 2024.1",
     "hgdl ~= 2.4.2",  # >= 2.4.2 (HGDL `info`), < 2.5
     "loguru",
+    "psutil",  # free memory, for fvgp.model_choice
     "threadpoolctl",  # one BLAS thread per piece in fvgp.grid_gp
 ]
 # imate
