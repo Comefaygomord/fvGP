@@ -3,8 +3,8 @@
 No model wins everywhere, so there are several, and :py:func:`choose_model` picks in two steps.
 
 1. **Rules.** Every :py:class:`Model` in the list says whether it is a candidate for a :py:class:`Problem`: the number
-   of points, dimensions and outputs, the memory of the computer. These limits are about time and memory, which are
-   known in advance (docs/source/api/choosing.md).
+   of points, dimensions and outputs, the memory of the computer and of its GPU. These limits are about time and
+   memory, which are known in advance (docs/source/api/choosing.md).
 2. **A comparison on the data**, if several candidates are left. How smooth a function is cannot be read off n and D.
    Every candidate is trained on a part of the data and predicts the rest. Its score is the mean log predictive density
 
@@ -19,20 +19,28 @@ No model wins everywhere, so there are several, and :py:func:`choose_model` pick
 ``register_model`` adds a model to the list; nothing else has to change, in gpCAM neither if the class is known there.
 dev/model_choice.md has the measurements.
 """
+import ctypes
+import sys
 import warnings
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Callable
 
 import numpy as np
 import psutil
 from loguru import logger
 
+from . import gp_lin_alg
 from .gp import GP
 from .grid_gp import GridGP
 from .vecchia_gp import VecchiaGP
 
 DENSE_MAX_POINTS = 5000         # up to this many points the dense GP is trained in half a minute or less
 DENSE_MEMORY = 6 * 8            # bytes per entry of K that training the dense GP takes at its peak
+GPU_MIN_POINTS = 2000           # from here on the dense GP goes to a CUDA GPU, if there is one: several times faster,
+GPU_MAX_POINTS = 20000          # and up to here it takes about a minute there (dev/gpu_mixed_precision.md)
+GPU_MEMORY = 10                 # bytes per entry of K that this takes on the card
+HOST_MEMORY = 3 * 8             # and on the computer: the factor in double precision, and copies of it
 GRID_MIN_POINTS = 300000        # in 2-D, from here on GridGP trains faster than VecchiaGP, with equal errors
 COMPARE_MIN_POINTS = 30         # with fewer points a comparison says little: the first candidate is taken
 COMPARE_POINTS = 1250           # the comparison uses at most this many points
@@ -40,9 +48,29 @@ FOLDS = 5                       # each fifth is predicted from the others, up to
 FOLDS_MAX_POINTS = 300          # above, one fifth is enough
 
 
+def _free_gpu_memory():
+    """Free bytes on the CUDA GPU that fvGP would use, 0 without one."""
+    try: ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+    except OSError: return 0                            # no driver: spares the seconds that importing torch takes
+    return _free_memory_of_engine()
+
+
+def _free_memory_of_engine():
+    with warnings.catch_warnings():                     # that there is no GPU is no news here
+        warnings.simplefilter("ignore")
+        engine = gp_lin_alg.get_gpu_engine({})
+    if engine == "torch":  # pragma: no cover - needs a GPU
+        import torch
+        return torch.cuda.mem_get_info()[0] if torch.cuda.is_available() else 0
+    if engine == "cupy":  # pragma: no cover - needs a GPU
+        import cupy
+        return cupy.cuda.runtime.memGetInfo()[0]
+    return 0
+
+
 @dataclass(frozen=True)
 class Problem:
-    """What the rules can see. ``memory``: free memory in bytes."""
+    """What the rules can see. ``memory``: free memory in bytes; ``gpu_memory``: that of a CUDA GPU, or 0."""
     n: int
     D: int                      # 0 if the inputs are not an array of vectors
     outputs: int
@@ -55,6 +83,9 @@ class Problem:
                    outputs=1 if np.ndim(y_data) == 1 else np.shape(y_data)[1],
                    memory=psutil.virtual_memory().available)
 
+    @cached_property
+    def gpu_memory(self): return _free_gpu_memory()
+
     @property
     def simple(self):
         """Vectors as inputs and one output: what the special models ask for."""
@@ -62,8 +93,14 @@ class Problem:
 
     @property
     def dense(self):
-        """Few enough points for a full covariance matrix, in time and in memory."""
+        """Few enough points for a full covariance matrix on the CPU, in time and in memory."""
         return self.n <= DENSE_MAX_POINTS and DENSE_MEMORY * self.n ** 2 <= self.memory
+
+    @property
+    def dense_on_gpu(self):
+        """The dense GP is better trained on the GPU: there is one, and enough and not too many points."""
+        return self.simple and GPU_MIN_POINTS <= self.n <= GPU_MAX_POINTS and \
+            HOST_MEMORY * self.n ** 2 <= self.memory and GPU_MEMORY * self.n ** 2 <= self.gpu_memory
 
 
 @dataclass(frozen=True)
@@ -126,10 +163,16 @@ def register_model(model):
     MODELS[model.name] = model
 
 
-register_model(Model("gp", GP, lambda p: not p.simple or p.dense))
+def _many(problem):
+    """Too many points for a dense GP."""
+    return problem.simple and not problem.dense and not problem.dense_on_gpu
+
+
+register_model(Model("gp", GP, lambda p: not p.simple or (p.dense and not p.dense_on_gpu)))
+register_model(Model("gp_gpu", GP, lambda p: p.dense_on_gpu, {"compute_device": "gpu"}))
 # nu = 5/2 first: where it is the worse one, its errors are up to 5% larger, against up to 24% the other way round
-register_model(Model("vecchia52", VecchiaGP, lambda p: p.simple and not p.dense, {"nu": 2.5}))
-register_model(Model("vecchia", VecchiaGP, lambda p: p.simple and not p.dense))
+register_model(Model("vecchia52", VecchiaGP, _many, {"nu": 2.5}))
+register_model(Model("vecchia", VecchiaGP, _many))
 register_model(Model("grid", GridGP, lambda p: p.simple and p.D == 2 and p.n >= GRID_MIN_POINTS, alone=True))
 register_model(Model("sle", GP, lambda p: False, {"kernel_function": "sle"}))
 
@@ -230,9 +273,9 @@ def choose_gp(x_data, y_data, noise_variances=None, model="auto", **kwargs):
     x_data, y_data, noise_variances
         As for :py:class:`fvgp.GP`.
     model : str, optional
-        "auto" (default): :py:func:`choose_model` picks. By hand: "gp", the dense :py:class:`fvgp.GP`; "vecchia" and
-        "vecchia52", :py:class:`fvgp.VecchiaGP` with a Matern kernel of smoothness 3/2 or 5/2; "grid",
-        :py:class:`fvgp.GridGP`; "sle", a GP with the sparse SLE kernel; or any other name in
+        "auto" (default): :py:func:`choose_model` picks. By hand: "gp", the dense :py:class:`fvgp.GP`; "gp_gpu", the
+        same on a GPU; "vecchia" and "vecchia52", :py:class:`fvgp.VecchiaGP` with a Matern kernel of smoothness 3/2 or
+        5/2; "grid", :py:class:`fvgp.GridGP`; "sle", a GP with the sparse SLE kernel; or any other name in
         ``fvgp.model_choice.MODELS``.
     kwargs
         Further arguments of the class of the model. With "auto" they mean a :py:class:`fvgp.GP`, whose arguments
