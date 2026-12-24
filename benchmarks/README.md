@@ -29,7 +29,7 @@ line records the commit and a mark of the local changes. A run can be stopped at
 
 | profile | regression | loops | limit | time, one version and the competitors |
 |---|---|---|---|---|
-| `quick` | 8 problems, n = 200 and 1000, 2 seeds; 3 with 5000 | 2 optimizations, 1 mapping | 60 s | about an hour |
+| `quick` | 8 problems, n = 200 and 1000, 2 seeds; 3 with 5000 | 2 optimizations, 1 mapping | 60 s | QUICK |
 | `standard` | 22 problems, n = 200 to 100 000, 2 seeds, 3 noise levels | 6 optimizations, 5 mappings | 300 s | a night or more |
 | `full` | 30 problems, n = 50 to 1 000 000, 5 seeds | 6 optimizations with 20 seeds | 1800 s | days |
 
@@ -67,7 +67,7 @@ The models are in `methods.py`; a new one is one decorated function.
 - One trial at a time, each in a new process, with the same number of threads. Importing a library is not timed.
 - A trial beyond the time or memory limit is stopped and recorded; larger sizes of the same problem are then recorded
   as `skipped`. Failures count as an infinite error in the rankings.
-- `sle`, `grid` and `svgp` start at 1000 points: they are approximations for many points.
+- `sle`, `grid` and `svgp` start at 2000 points: they are approximations for many points.
 
 ## Limits
 

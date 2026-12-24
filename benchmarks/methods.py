@@ -78,7 +78,7 @@ def fvgp_choose(x, y, threads):
     yield _fvgp_predict(gp)
 
 
-@method("fvgp_sle", "regression", "ours", min_n=1000, note="sparse + low rank kernel")
+@method("fvgp_sle", "regression", "ours", min_n=2000, note="sparse + low rank kernel")
 def fvgp_sle(x, y, threads):
     try: from fvgp.sle import SLEKernel  # noqa: F401
     except ImportError: raise Unsupported("no SLE kernel in this version")
@@ -89,7 +89,7 @@ def fvgp_sle(x, y, threads):
     yield _fvgp_predict(gp)
 
 
-@method("fvgp_grid", "regression", "ours", dims=(2, 2), min_n=1000, note="GridGP, Matern-1 on a grid")
+@method("fvgp_grid", "regression", "ours", dims=(2, 2), min_n=2000, note="GridGP, Matern-1 on a grid")
 def fvgp_grid(x, y, threads):
     try: from fvgp.grid_gp import GridGP
     except ImportError: raise Unsupported("no GridGP in this version")
@@ -184,7 +184,7 @@ def botorch_default(x, y, threads):
     yield predict
 
 
-@method("svgp", "regression", "competitors", min_n=1000, note="GPyTorch, 512 inducing points, 1500 steps of Adam, float32")
+@method("svgp", "regression", "competitors", min_n=2000, note="GPyTorch, 512 inducing points, 1500 steps of Adam, float32")
 def svgp(x, y, threads):
     import gpytorch as G
     import torch
