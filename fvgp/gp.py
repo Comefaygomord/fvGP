@@ -9,7 +9,7 @@ from .distributed_solver import DISTRIBUTED_MODE
 from .gp_prior import GPprior
 from .gp_data import GPdata
 from .gp_marginal_likelihood import GPMarginalLikelihood
-from .gp_likelihood import GPlikelihood
+from .gp_likelihood import GPlikelihood, default_noise_variance
 from .gp_training import GPtraining
 from .gp_posterior import GPposterior
 from .gp_kv import GPkv, sequential_linalg_state
@@ -92,7 +92,8 @@ class GP:
     init_hyperparameters : np.ndarray, optional
         Vector of hyperparameters used to initiate the GP.
         The default is an array of ones with the right length for the anisotropic Matern
-        kernel with automatic relevance determination (ARD); with ``multi_task_mode='cartesian'``
+        kernel with automatic relevance determination (ARD), followed by a noise variance
+        if nothing else defines the noise (see ``noise_variances``); with ``multi_task_mode='cartesian'``
         the output direction is simply considered a separate dimension. If ``gp2Scale`` is
         enabled, the default kernel changes to the anisotropic Wendland kernel. With
         ``multi_task_mode='kronecker'`` and the default coregionalization kernel, the default is
@@ -106,8 +107,11 @@ class GP:
         A numpy array defining the uncertainties/noise in the
         ``y_data`` in form of a point-wise variance. Shape (V).
         Note: if no noise_variances are provided here, the noise_function
-        callable will be used; if the callable is not provided, the noise variances
-        will be set to ``abs(np.mean(y_data)) / 100.0``. If
+        callable will be used. If the callable is not provided either, the noise is one
+        variance, the same for all points. If ``init_hyperparameters`` is not given and the kernel is
+        fvGP's choice, that variance is **one more hyperparameter, the last one**, which ``train``
+        learns; it starts at ``(0.01 * mean(|y_data|))**2``. Hyperparameters, or bounds given to
+        ``train``, that have no entry for it keep it fixed at that value. If
         noise covariances are required (correlated noise), make use of the ``noise_function``.
         Only provide a noise function OR ``noise_variances``, not both.
         With ``multi_task_mode='cartesian'`` the shape is (V, No), one variance per observation,
@@ -225,9 +229,8 @@ class GP:
         of the noise variances; with ``gradient_per_direction=True`` a 1d array of length N per
         direction. The matrix forms (len(hyperparameters) x N x N), or N x N per direction, are
         deprecated along with matrix-valued noise.
-        If None is provided, either
-        zeros are returned since the default noise function does not depend on
-        hyperparameters, or, if ``noise_function`` is provided but no noise function gradient,
+        If None is provided, either the exact derivatives of the default noise are used,
+        or, if ``noise_function`` is provided but no noise function gradient,
         a finite-difference approximation will be used.
         The same rules regarding ``gradient_per_direction`` as for the kernel definition apply here.
         That means the function will have an additional ``direction`` parameter.
@@ -715,6 +718,7 @@ class GP:
         assert len(x_data) == len(y_data), "x_data and y_data do not have the same lengths."
 
         if args is None: args = {}
+        own_hyperparameters = init_hyperparameters is None
         kernel_function, init_hyperparameters, linalg_mode = self._choose_kernel(
             kernel_function, x_data, y_data, init_hyperparameters, linalg_mode, args, gp2Scale=gp2Scale,
             compute_device=compute_device, multi_task_mode=multi_task_mode,
@@ -780,6 +784,8 @@ class GP:
                     f"hyperparameters: [length scales (D), W (n_out * rank, row-major), kappa (n_out)], "
                     f"then any of the mean and noise functions. Got {len(init_hyperparameters)}.")
         hyperparameters = init_hyperparameters
+        default_noise = noise_function is None and noise_variances is None and prior_mean_function is None
+        noise_index = self._default_kernel_size(kernel_function) if default_noise else None
         ########################################
         # prepare initial hyperparameters and bounds
         if self._Euclidean:
@@ -797,6 +803,9 @@ class GP:
         # warn if they could not be prepared
         if hyperparameters is None:
             raise Exception("'init_hyperparameters' not provided and could not be calculated. Please provide them ")
+        # Nothing about the hyperparameters or the noise was specified: learn the noise as one more hyperparameter
+        if own_hyperparameters and noise_index == len(hyperparameters) and kernel_function_grad is None:
+            hyperparameters = np.append(hyperparameters, default_noise_variance(self.data.y_data))
 
         if compute_device == 'gpu':
             # A blanket check only: whether a *specific* engine request can be honored is
@@ -830,6 +839,7 @@ class GP:
                                        self.trainer,
                                        noise_function=noise_function,
                                        noise_function_grad=noise_function_grad,
+                                       noise_index=noise_index,
                                        )
 
         ##########################################
@@ -1066,8 +1076,8 @@ class GP:
             A numpy array defining the uncertainties in the data ``y_data`` in form of a point-wise variance.
             Shape (V); (V, No) with ``multi_task_mode='cartesian'``, np.nan where ``y_new`` is.
             Note: if no variances are provided here, the noise_covariance
-            callable will be used; if the callable is not provided the noise variances
-            will be set to ``abs(np.mean(y_data)) / 100.0``. If you provided a noise function at initialization,
+            callable will be used; if the callable is not provided either, the default noise applies
+            (see ``noise_variances`` of the class). If you provided a noise function at initialization,
             the ``noise_variances_new`` will be ignored.
         append : bool, optional
             Indication whether to append to or overwrite the existing dataset. Default=True.
@@ -1122,15 +1132,29 @@ class GP:
         """
         if not self._Euclidean: raise Exception("Please provide custom hyperparameter bounds to "
                                                "the training in the non-Euclidean setting")
+        if self.likelihood.learns_noise(self.hyperparameters):
+            variance, start = np.var(self.y_data), default_noise_variance(self.y_data)
+            return np.vstack([self._default_kernel_bounds(self.hyperparameters[:-1]),
+                              [min(1e-6 * variance, start), max(variance, start)]])
+        return self._default_kernel_bounds(self.hyperparameters)
+
+    def _default_kernel_size(self, kernel):
+        """The number of hyperparameters of a kernel whose layout fvGP knows, else None."""
+        if kernel is None: return self.index_set_dim + 1
+        if isinstance(kernel, (CoregionalizationKernel, sle.SLEKernel)):
+            return kernel.n_hyperparameters(self.input_set_dim)
+        return None
+
+    def _default_kernel_bounds(self, hyperparameters):
         # the coregionalization kernel knows its own layout
         kernel = self._kernel
         if isinstance(kernel, CoregionalizationKernel) and \
-                len(self.hyperparameters) == kernel.n_hyperparameters(self.input_set_dim):
+                len(hyperparameters) == kernel.n_hyperparameters(self.input_set_dim):
             return kernel.default_bounds(self.x_data, self.y_data)
         if isinstance(kernel, sle.SLEKernel) and \
-                len(self.hyperparameters) == kernel.n_hyperparameters(self.input_set_dim):
+                len(hyperparameters) == kernel.n_hyperparameters(self.input_set_dim):
             return kernel.hyperparameter_bounds(self.x_data, self.y_data, sle.PER_ROW)
-        if len(self.hyperparameters) != self.index_set_dim + 1:
+        if len(hyperparameters) != self.index_set_dim + 1:
             raise Exception("Please provide custom hyperparameter_bounds when kernel, mean or noise"
                             " functions are customized")
         hyperparameter_bounds = np.zeros((self.index_set_dim + 1, 2))
@@ -1452,6 +1476,15 @@ class GP:
             if dask_client is None: raise Exception("Please provide a dask_client for asynchronous training")   # pragma: no cover
         
         #hyperparameter bounds and init checks
+        # bounds, or a start, for the kernel alone: the noise is not to be learned
+        given = init_hyperparameters if hyperparameter_bounds is None else hyperparameter_bounds
+        if given is not None and self.likelihood.learns_noise(self.hyperparameters) and \
+                len(given) == len(self.hyperparameters) - 1:
+            warnings.warn("The hyperparameter_bounds or init_hyperparameters have no entry for the noise "
+                          "variance, the last hyperparameter. "
+                          "The noise is not learned but fixed at (0.01 * mean(|y_data|))^2. To learn it, add "
+                          "an entry, such as the bounds [1e-6 * var(y), var(y)].")
+            self.set_hyperparameters(self.hyperparameters[:-1])
         if hyperparameter_bounds is None:
             hyperparameter_bounds = self._get_default_hyperparameter_bounds()
             warnings.warn("Default hyperparameter_bounds initialized because none were provided. "

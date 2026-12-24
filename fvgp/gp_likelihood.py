@@ -14,12 +14,21 @@ def _warn_matrix_noise(source):
         f"linalg_mode 'low_rank' already requires vector noise.", FutureWarning, stacklevel=3)
 
 
+def default_noise_variance(y_data):
+    """The noise variance before training, if none is given: (1% of the mean |y|)^2."""
+    return (np.mean(abs(y_data)) / 100.0)**2
+
+
 class GPlikelihood:
+    # position of the learned noise variance in the hyperparameters; None if the noise is the user's
+    noise_index = None
+
     def __init__(self,
                  data,
                  trainer,
                  noise_function=None,
                  noise_function_grad=None,
+                 noise_index=None,
                  ):
 
         self.data = data
@@ -41,10 +50,17 @@ class GPlikelihood:
         elif self.noise_variances is not None:
             self.noise_function = self._measured_noise_function
         else:
-            warnings.warn(
-                "No noise function or measurement noise provided. "
-                "Noise variances will be set to (0.01 * mean(|y_data|))^2.",
-                stacklevel=2)
+            self.noise_index = noise_index
+            if self.learns_noise(self.hyperparameters):
+                warnings.warn(
+                    "No noise function or measurement noise provided. "
+                    f"One noise variance for all points is learned as the last hyperparameter, number {noise_index}.",
+                    stacklevel=2)
+            else:
+                warnings.warn(
+                    "No noise function or measurement noise provided. "
+                    "Noise variances will be set to (0.01 * mean(|y_data|))^2.",
+                    stacklevel=2)
             self.noise_function = self._default_noise_function
 
         if callable(noise_function_grad):
@@ -115,9 +131,14 @@ class GPlikelihood:
         return grad
 
     ##################################################################################
+    def learns_noise(self, hyperparameters):
+        """Whether these hyperparameters end with a noise variance. Without it the default noise is a constant."""
+        return self.noise_index is not None and len(hyperparameters) == self.noise_index + 1
+
     def _default_noise_function(self, x, hyperparameters):
-        noise = np.ones((len(x))) * (np.mean(abs(self.y_data)) / 100.0)**2
-        return noise
+        # abs: optimizers without bounds (adam) can step below 0; the length scales are symmetric there, too
+        if self.learns_noise(hyperparameters): return np.full(len(x), abs(hyperparameters[self.noise_index]))
+        return np.full(len(x), default_noise_variance(self.y_data))
 
     def _measured_noise_function(self, x, hyperparameters):
         if self._is_x_data(x):
@@ -141,15 +162,13 @@ class GPlikelihood:
         # non-Euclidean points are opaque objects: compare by identity, never through numpy
         return all(a is b for a, b in zip(x, x_data))
 
-    @staticmethod
-    def _default_dnoise_dh(x, hps):
+    def _default_dnoise_dh(self, x, hps):
         gr = np.zeros((len(hps), len(x)))
+        if self.learns_noise(hps): gr[self.noise_index] = np.copysign(1.0, hps[self.noise_index])
         return gr
 
-    @staticmethod
-    def _default_dnoise_dh_econ(x, hps, i):
-        gr = np.zeros((len(x)))
-        return gr
+    def _default_dnoise_dh_econ(self, x, hps, i):
+        return self._default_dnoise_dh(x, hps)[i]
 
     ##########################
     def _finitediff_dnoise_dh(self, x, hps):
@@ -182,9 +201,15 @@ class GPlikelihood:
             V=self.V,
             noise_function=self.noise_function,
             noise_function_grad=self.noise_function_grad,
-            v_n_params=self.v_n_params
+            v_n_params=self.v_n_params,
+            noise_index=self.noise_index
             )
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        # the default gradients were static methods up to 4.11.1: bind those of older pickles
+        name = getattr(self.noise_function_grad, "__name__", None)
+        if name in ("_default_dnoise_dh", "_default_dnoise_dh_econ") and \
+                not hasattr(self.noise_function_grad, "__self__"):
+            self.noise_function_grad = getattr(self, name)

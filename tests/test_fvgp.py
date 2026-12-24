@@ -5792,8 +5792,8 @@ def test_kronecker_mode_flat_default_kernel_training_data_and_pickling():
         gp = GP(x, y, multi_task_mode="kronecker", args=flat)
     assert any("flattened output" in str(w.message) and "more than args['kronecker_coregionalization_max_outputs']"
                in str(w.message) for w in caught)
-    hps = gp.hyperparameters
-    assert len(hps) == 4    # D + 2, the Cartesian fvGP default's layout
+    assert len(gp.hyperparameters) == 5    # D + 2, the Cartesian fvGP default's layout, and the noise
+    hps = gp.hyperparameters[:4]           # without the noise it is the default constant, as in `cart`
 
     def cartesian_default(x1, x2, h):
         """np.kron of the two default factors; the Cartesian default itself is not separable."""
@@ -8135,3 +8135,119 @@ def test_gp2Scale_posterior_covariance_with_a_sparse_kernel_matches_dense(client
     # x_pred without the data points: there the joint prior is singular up to its jitter
     for method, key in (("gp_relative_information_entropy", "RIE"), ("gp_total_correlation", "total correlation")):
         assert np.allclose(getattr(gp, method)(x_pred[:5])[key], getattr(reference, method)(x_pred[:5])[key])
+
+
+##########################################################################
+# The noise is learned by default
+##########################################################################
+def _noisy_data(n=60, noise=0.2, seed=0):
+    rng = np.random.default_rng(seed)
+    x = rng.random((n, 2))
+    return x, np.sin(5. * x[:, 0]) + x[:, 1] + noise * rng.standard_normal(n)
+
+
+def test_the_noise_is_learned_by_default():
+    """One more hyperparameter, the last; it starts at the former fixed noise and finds the true one."""
+    x, y = _noisy_data(200)
+    with pytest.warns(UserWarning, match="learned as the last hyperparameter, number 3"):
+        gp = GP(x, y)
+    start = (0.01 * np.mean(abs(y))) ** 2
+    assert np.allclose(gp.hyperparameters, [1., 1., 1., start])
+    assert np.allclose(gp.likelihood.V, start)
+    with pytest.warns(UserWarning, match="Default hyperparameter_bounds"):
+        gp.train()
+    assert 0.15 < np.sqrt(gp.hyperparameters[-1]) < 0.25
+    assert np.allclose(gp.likelihood.V, gp.hyperparameters[-1])
+    # predictions of measurements contain the learned noise
+    xp = x[:4] + 0.01
+    v = gp.posterior_covariance(xp, variance_only=True)["v(x)"]
+    assert np.allclose(gp.posterior_covariance(xp, variance_only=True, add_noise=True)["v(x)"] - v,
+                       gp.hyperparameters[-1])
+
+
+def test_the_learned_noise_survives_new_data_and_pickling():
+    import pickle
+    x, y = _noisy_data()
+    gp = GP(x, y)
+    gp.set_hyperparameters(np.array([1.2, 0.5, 0.8, 0.03]))
+    gp.update_gp_data(x[:5] + 0.01, 100. * y[:5])
+    assert np.allclose(gp.likelihood.V, 0.03) and len(gp.likelihood.V) == 65
+    restored = pickle.loads(pickle.dumps(gp))
+    assert restored.likelihood.learns_noise(restored.hyperparameters)
+    assert restored.log_likelihood() == gp.log_likelihood()
+
+
+@pytest.mark.parametrize("gradient_per_direction", [False, True])
+@pytest.mark.parametrize("mode", [None, "independent", "cartesian", "kronecker"])
+def test_the_learned_noise_equals_a_noise_function(mode, gradient_per_direction):
+    """Likelihood, gradient and posterior of the GP with the same noise written by the user."""
+    x, y = _noisy_data(30)
+    if mode is not None: y = np.column_stack([y, 2. * y + x[:, 0]])
+    kwargs = dict(gradient_per_direction=gradient_per_direction, multi_task_mode=mode or "independent")
+    gp = GP(x, y, **kwargs)
+    hps = gp.hyperparameters * 0.9 + 0.05
+    gp.set_hyperparameters(hps)
+    reference = GP(x, y, hps, noise_function=lambda x, h: np.full(len(x), h[-1]), **kwargs)
+    assert np.isclose(gp.log_likelihood(), reference.log_likelihood(), rtol=1e-12)
+    gradient = gp.marginal_likelihood.neg_log_likelihood_gradient(hps)
+    assert np.allclose(gradient, reference.marginal_likelihood.neg_log_likelihood_gradient(hps), rtol=1e-4)
+    assert abs(gradient[-1]) > 1e-3
+    assert np.allclose(gp.posterior_mean(x[:3])["m(x)"], reference.posterior_mean(x[:3])["m(x)"])
+    bounds = gp._get_default_hyperparameter_bounds()
+    assert bounds.shape == (len(hps), 2) and np.allclose(bounds[-1], [1e-6 * np.var(y), np.var(y)])
+
+
+def test_a_negative_noise_hyperparameter_counts_as_its_absolute_value():
+    """An optimizer without bounds, adam, can step there."""
+    x, y = _noisy_data(20)
+    gp = GP(x, y)
+    plus, minus = np.array([1., 1., 1., 0.1]), np.array([1., 1., 1., -0.1])
+    assert gp.log_likelihood(plus) == gp.log_likelihood(minus)
+    gradient = gp.marginal_likelihood.neg_log_likelihood_gradient
+    assert np.isclose(gradient(plus)[-1], -gradient(minus)[-1])
+
+
+@pytest.mark.parametrize("given", ["hyperparameter_bounds", "init_hyperparameters"])
+def test_training_input_without_a_noise_entry_keeps_the_noise_fixed(given):
+    """Scripts written before the noise was learned: same model, same result, and a warning."""
+    x, y = _noisy_data()
+    fixed = (0.01 * np.mean(abs(y))) ** 2
+    bounds = np.array([[0.01, 10.], [0.05, 5.], [0.05, 5.]])
+    value = {"hyperparameter_bounds": bounds, "init_hyperparameters": np.ones(3)}[given]
+    gp, former = GP(x, y), GP(x, y, np.ones(3))
+    with pytest.warns(UserWarning, match="no entry for the noise variance"):
+        trained = gp.train(n_restarts=1, **{given: value})
+    assert len(trained) == 3 and np.allclose(gp.likelihood.V, fixed)
+    assert np.allclose(trained, former.train(n_restarts=1, **{given: value}))
+
+
+@pytest.mark.parametrize("kwargs", [
+    dict(init_hyperparameters=np.ones(3)),
+    dict(noise_variances=np.full(60, 0.04)),
+    dict(init_hyperparameters=np.ones(4), noise_function=lambda x, h: np.full(len(x), 0.04)),
+    dict(init_hyperparameters=np.ones(4), prior_mean_function=lambda x, h: np.full(len(x), h[3])),
+])
+def test_the_noise_is_not_learned_when_something_is_specified(kwargs):
+    x, y = _noisy_data()
+    gp = GP(x, y, **kwargs)
+    assert not gp.likelihood.learns_noise(gp.hyperparameters)
+    expected = (0.01 * np.mean(abs(y))) ** 2 if set(kwargs) & {"prior_mean_function"} or len(kwargs) == 1 and \
+        "init_hyperparameters" in kwargs else 0.04
+    assert np.allclose(gp.likelihood.V, expected)
+    assert len(gp.hyperparameters) == len(kwargs.get("init_hyperparameters", np.ones(3)))
+
+
+def test_default_noise_gradients_of_older_pickles_are_bound():
+    """Up to 4.11.1 they were static methods, pickled without their object."""
+    from fvgp.gp_likelihood import GPlikelihood
+    x, y = _noisy_data(20)
+    likelihood = GP(x, y, np.ones(3)).likelihood
+    for name in ("_default_dnoise_dh", "_default_dnoise_dh_econ"):
+        state = likelihood.__getstate__()
+        del state["noise_index"]
+        state["noise_function_grad"] = getattr(GPlikelihood, name)
+        old = GPlikelihood.__new__(GPlikelihood)
+        old.__setstate__(state)
+        assert old.noise_index is None
+        args = (x, np.ones(3)) + ((0,) if name.endswith("econ") else ())
+        assert not np.any(old.noise_function_grad(*args))
