@@ -27,6 +27,12 @@ from scipy.special import gammaln
 
 _NU = (0.5, 1.5, 2.5, np.inf)
 
+# When GP switches from its dense Matern kernel to SLEKernel by itself (dev/sle_crossover.md). Measured on
+# a CPU: not where SLE becomes more accurate, which was never seen, but where the dense GP gets too slow.
+AUTO_MIN_POINTS = 10000
+AUTO_MAX_DIM = 3
+PER_ROW = 50            # nonzeros per row of S that the default bounds of such a GP allow
+
 
 def _kappa(w, nu):
     """The inner kernel with unit variance and length scale, as a function of w = d^2."""
@@ -160,13 +166,15 @@ class SLEKernel:
     def n_hyperparameters(self, input_dim=1):
         return 3 + (input_dim if self.ard else 1)
 
-    def hyperparameter_bounds(self, x, y):
+    def hyperparameter_bounds(self, x, y, per_row=None):
         """Bounds for training on (x, y), (H, 2).
 
         The radius starts at the covering radius, the largest distance from a data point to its
         nearest landmark (for ``"all"`` to its nearest other data point), so that no data point is
         outside every support, and ends at the largest distance from a landmark. The upper end is
         generous; lower it to bound the number of nonzeros of S, which is what decides the cost.
+        ``per_row`` does that: the radius ends where S has that many nonzeros per row, estimated on
+        300 points, and starts at 0.4 times that if the covering radius is larger.
         With ``neighbors`` all of this is in units of the scales s_l.
         """
         kernel = self.for_data(x)
@@ -179,8 +187,22 @@ class SLEKernel:
             largest /= float(np.min(kernel.scales))
         lower = max(1.05 * float(np.max(nearest)), 1e-3 * largest)
         radius = [lower, max(2.0 * largest, 2.0 * lower)]
+        if per_row is not None:
+            upper = kernel._radius_for(x, per_row, 1e-3 * lower, radius[1])
+            radius = [min(lower, 0.4 * upper), upper]
         return np.array([[1e-2 * variance, 1e2 * variance], [5e-2, 5e1], [1e-1, 1e1]]
                         + [radius] * (self.n_hyperparameters(np.shape(x)[1]) - 3 if self.ard else 1))
+
+    def _radius_for(self, x, per_row, low, high):
+        """The largest radius in [low, high] with about ``per_row`` nonzeros per row of S."""
+        probe = _take(x, range(0, len(x), max(1, len(x) // 300)))
+        shape = np.ones(self.n_hyperparameters(np.shape(x)[1]) if self.ard else 4)
+        for _ in range(25):
+            middle = np.sqrt(low * high)
+            shape[3:] = middle
+            if self(probe, x, shape).nnz > per_row * len(probe): high = middle
+            else: low = middle
+        return low
 
     def _nearest_in_scales(self, x):
         """min over the landmarks of distance / s_l, for every point, in chunks of 1000 points. The

@@ -1,6 +1,4 @@
-=======
 History
-=======
 
 This changelog was restarted; for releases before the first entry below, see the
 git history and the release tags.
@@ -22,7 +20,6 @@ Changes
   as the data around them is thin, was the most accurate choice in dev/sle_landmarks.md.
 * A kernel with a method ``for_data(x)`` can follow the data: when it returns another kernel
   after an append, K is recomputed in full instead of augmented.
-
 * **Faster dense GPs, with the same results to about 1e-11.** The default kernel, the distance
   matrices and the built-in stationary kernels are evaluated in cache-sized blocks of rows, on
   several threads (``OMP_NUM_THREADS`` is respected). The likelihood gradient forms (K+V)^-1 once
@@ -41,14 +38,19 @@ Changes
 * The default gp2Scale kernel on the CPU returns a sparse matrix from a k-d tree search,
   ``fvgp.kernels.wendland_anisotropic_gp2Scale_default``: the same values as before without
   evaluating the zeros.
+* **The default kernel depends on the number of points**: ``kernel_function="auto"`` (or None)
+  is the Matern kernel as before, but ``SLEKernel(neighbors=10)`` with ``linalg_mode="sparseLU"`` for
+  more than 10000 points in up to 3 dimensions when nothing else is customized, with a warning.
+  ``"matern"`` and ``"sle"`` choose by name, ``args["sle_auto_min_points"]`` moves the switch. See
+  dev/sle_crossover.md: the switch is about time, not accuracy.
 
 Bug fixes
 ~~~~~~~~~
 
+* A GP with ``linalg_mode="sparseLU"`` could not be copied or pickled, which also broke gpCAM's
+  ``ask(n > 1)``.
 * Appending data to a GP without gp2Scale whose kernel returns sparse matrices raised a
   ``ValueError``.
-
-* A GP with ``linalg_mode="sparseLU"`` can be pickled and deep-copied, which gpCAM's greedy batches need.
 
 * gp2Scale with a kernel that returns sparse matrices (e.g.
   ``wendland_anisotropic_gp2Scale_cpu_sparse``): ``posterior_mean(x, hyperparameters=...)``
