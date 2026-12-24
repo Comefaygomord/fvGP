@@ -49,12 +49,13 @@ def test_as_accurate_as_float64(hps, noise):
     W = np.linalg.solve(L, k)
     exact = kernels.matern_anisotropic_diff1_contraction(x, hps, inverse - solution @ solution.T / 2)
     dV = np.linspace(0.0, 1.0, N)
+    rounding = 8 * np.finfo(np.float32).eps * hps[0]   # k^T (K+V)^-1 k is not refined
     for matrix in _matrices(x, hps, V):
         factor = MixedFactor(matrix)
         np.testing.assert_allclose(factor.solve(B), solution, atol=1e-6 * np.abs(solution).max())
         assert abs(factor.logdet() - 2.0 * np.log(np.diag(L)).sum()) < 1e-3
-        np.testing.assert_allclose(factor.quadratic(k), W.T @ W, atol=1e-7 * hps[0])
-        np.testing.assert_allclose(factor.quadratic_diagonal(k), (W * W).sum(0), atol=1e-7 * hps[0])
+        np.testing.assert_allclose(factor.quadratic(k), W.T @ W, atol=rounding)
+        np.testing.assert_allclose(factor.quadratic_diagonal(k), (W * W).sum(0), atol=rounding)
         derivative = MixedDerivative(factor, solution)
         G = derivative.host_G
         assert G is derivative.host_G

@@ -28,7 +28,8 @@ Storage on the card is one float32 matrix. With the default kernel K is not form
 ## Accuracy
 
 Against float64 on a CPU (n = 1500 and 4000, D = 3 and 8, extreme hyperparameters included): log-determinant within
-1e-6 to 2e-3, solves within 1e-7. Training reaches the same optimum (see below for an extreme case).
+1e-6 to 2e-3, solves within 1e-7. Predicted variances are not
+refined: relative errors of 1e-6 to 5e-6, and 3e-4 where the noise is 1e-6 of the signal variance. Training reaches the same optimum (see below for an extreme case).
 
 ## Speed
 
