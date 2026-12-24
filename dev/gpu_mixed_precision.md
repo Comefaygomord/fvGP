@@ -58,8 +58,8 @@ Full training (fvGP: its default, 5 starts; GPyTorch: 1 start), seconds, and the
 | 2000 | 8 | 4.3 | **0.9** | 0.0229 | 0.0230 |
 | 5000 | 3 | **2.6** | 9.8 | 0.0163 | 0.0169 |
 | 5000 | 8 | **4.4** | 9.2 | 0.0164 | 0.0164 |
-| 10000 | 3 | **8.9** | 58 | 0.0117 | |
-| 10000 | 8 | **10.4** | 92 | 0.0134 | |
+| 10000 | 3 | **8.9** | 58 | 0.0117 | 0.0120 |
+| 10000 | 8 | **10.4** | 92 | 0.0134 | 0.0159 |
 
 GPyTorch's 10000-point times are from an earlier run in which another job shared the CPU. A single start of fvGP
 (`n_restarts=1`) is faster still below 5000 points (0.45 s and 0.73 s at 1000 and 2000 points in 3-D) but ended in a
@@ -82,12 +82,11 @@ sparse variational GP (SVGP, 512 inducing points):
 This needs 12.6 GB on the card at 50000 points. It is a recipe, not a default:
 
 ```python
-h = GP(x[subset], y[subset], compute_device="gpu", kernel_function="matern").train()
-gp = GP(x, y, init_hyperparameters=h, compute_device="gpu", kernel_function="matern")   # as many entries: see below
+noise = dict(noise_function=lambda x, h: np.full(len(x), h[-1]))
+kw = dict(compute_device="gpu", kernel_function="matern", init_hyperparameters=start, **noise)
+h = GP(x[subset], y[subset], **kw).train(hyperparameter_bounds=bounds)
+gp = GP(x, y, **{**kw, "init_hyperparameters": h})
 ```
-
-`GP` learns its noise only if it chose the initial hyperparameters itself, so the second line needs the noise given
-as a noise function that returns the last entry of `h`.
 
 ## Limits
 

@@ -1280,12 +1280,16 @@ class GP:
             For ``method='local'`` with ``n_restarts > 1`` and at least 1000 points: run the restarts
             on a random quarter of the data, 64 times cheaper per step for a dense GP, and then one
             optimization on all the data, from the result or from the starting point, whichever is
-            more likely. That one uses 0.01 times the ``tolerance`` and, where the bounds are positive and
-            span a decade, logarithmic coordinates. Default True. False runs every restart on all the
+            more likely. That one uses logarithmic coordinates, as described under ``tolerance``.
+            Default True. False runs every restart on all the
             data. Used only for synchronous training of the marginal likelihood with ``L-BFGS-B``,
             without constraints, and not in Kronecker mode.
         tolerance : float, optional
-            Used as termination criterion for local optimizers. Default = 0.0001.
+            Used as termination criterion for local optimizers. Default = 0.0001. ``method='local'``
+            with ``L-BFGS-B`` and no constraints then continues once from the best result, on the
+            logarithm of the hyperparameters whose bounds are positive and span a decade, until no entry
+            of the gradient exceeds ``100 * tolerance``, because the first criterion alone (one iteration
+            improves the objective by less than the fraction ``tolerance``) often stops short of the optimum.
         max_iter : int, optional
             Maximum number of iterations for global and local optimizers. Default = 10000.
             For ``method='mcmc'`` it is the maximum length of the chain, reached exactly with
@@ -1586,7 +1590,7 @@ class GP:
                                                   max_iter=max_iter, n_restarts=n_restarts, info=info)
                   if start is not None:
                       init_hyperparameters, n_restarts = start, 1
-                      tolerance, local_log_scale = 0.01 * tolerance, "auto"
+                      local_log_scale = "auto"
               hyperparameters = self.trainer.train(
                   objective_function=objective_function,
                   objective_function_gradient=objective_function_gradient,

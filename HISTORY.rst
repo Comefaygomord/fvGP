@@ -17,6 +17,12 @@ Changes
   ``args={"GPU_precision": "double"}`` always uses it. With the default kernel, K is no longer computed on the host
   and predictions run on the GPU. Measurements in dev/gpu_mixed_precision.md.
 
+* **Local training no longer stops short of the optimum.** ``train(method="local")``, the default, ended a run
+  once an iteration improved the log-likelihood by less than a fraction ``tolerance``. It now continues once
+  from the best result, on the logarithm of the hyperparameters, until the gradient is small. **Trained
+  hyperparameters change**, most with ``n_restarts=1`` and with outputs that are not scaled to variance 1.
+  Measurements: ``dev/training_stop.md``.
+
 * **A benchmark, ``benchmarks/``.** One command compares versions of fvGP and gpCAM with each other and with
   scikit-learn, GPyTorch, BoTorch, GPBoost and Optuna over dimensions and sizes, for regression,
   optimization and mapping. See ``benchmarks/README.md``.
