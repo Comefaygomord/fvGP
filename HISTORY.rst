@@ -16,6 +16,11 @@ Changes
   ``hyperparameters`` is one entry longer. Bounds or initial hyperparameters without an entry for the noise
   keep the fixed noise and the former results, with a warning.
 
+* **Many points in any number of dimensions: fvgp.VecchiaGP.** A separate class that conditions every point on its
+  nearest neighbors (Vecchia's approximation), with the Matern kernel of ``GP`` (or nu = 5/2), exact gradients
+  and the noise learned or given. 20 000 points in 3 to 10 dimensions train in 5 to 7 s on 4 cores, without
+  compiled code. ``posterior_mean(x, exact=True)`` uses all the data, by preconditioned conjugate gradients.
+  Only on demand: neither ``GP`` nor ``choose_gp`` switch to it. Measurements and limits in dev/vecchia.md.
 * **Solves and log-determinants on the cluster: ``linalg_mode="distributedCG"``** for gp2Scale. So
   far the workers evaluated the kernel, but K was collected and solved with on the client. In this
   mode K stays on the workers in strips of rows, and preconditioned conjugate gradients and the
