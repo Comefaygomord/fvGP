@@ -172,6 +172,9 @@ class _Arrays:
     def empty(self, *shape, single=False):
         return self.xp.empty(shape, dtype=self.xp.float32 if single else self.xp.float64, **self.where)
 
+    def zeros(self, *shape):
+        return self.xp.zeros(shape, dtype=self.xp.float64, **self.where)
+
     def put(self, array):
         return _to_device(np.ascontiguousarray(array), self.engine, self.args)
 
@@ -278,7 +281,7 @@ class DefaultKernelMatrix(_Matrix):
         xp, arrays, n, k = self.arrays.xp, self.arrays, self.n, B.shape[1]
         D = self.z.shape[1]
         z2, single = self.z * self.z, arrays.single(self.z)
-        traces, quadratic, BKB = arrays.empty(D) * 0.0, arrays.empty(D) * 0.0, 0.0
+        traces, quadratic, BKB = arrays.zeros(D), arrays.zeros(D), 0.0
         # the columns B, B z_l and B z_l^2
         weighted = arrays.join([B] + [B * self.z[:, [l]] for l in range(D)] + [B * z2[:, [l]] for l in range(D)], 1)
         for a in range(0, n, ROWS):
@@ -382,7 +385,7 @@ class MixedFactor:
 
     def _transposed_product(self, u):
         """L^T u in float64."""
-        t = u * 0.0
+        t = self.arrays.zeros(*u.shape)
         for a in range(0, self.m, ROWS):
             b = min(a + ROWS, self.m)
             t[:b] += self.arrays.double(self._factor_rows(a, b)).T @ u[a:b]
@@ -390,7 +393,7 @@ class MixedFactor:
 
     def _product(self, t):
         """L t in float64."""
-        r = t * 0.0
+        r = self.arrays.zeros(*t.shape)
         for a in range(0, self.m, ROWS):
             b = min(a + ROWS, self.m)
             r[a:b] = self.arrays.double(self._factor_rows(a, b)) @ t[:b]
@@ -406,7 +409,7 @@ class MixedFactor:
     def _probes(self):
         """u = L^-T z, continued to the pivots such that (K + V) u is 0 there and S u elsewhere."""
         z = np.random.default_rng(0).integers(0, 2, (self.m, PROBES)) * 2.0 - 1.0
-        return self._backward(self.arrays.empty(self.rank, PROBES) * 0.0, self.arrays.put(z.astype(np.float32)))
+        return self._backward(self.arrays.zeros(self.rank, PROBES), self.arrays.put(z.astype(np.float32)))
 
     def _correct_logdet(self, u, Au):
         u, Su = u[self.rank:], Au[self.rank:]

@@ -553,6 +553,10 @@ class GP:
         - "GPU_device" : str; e.g. "cuda:1". The dense linear algebra needs double precision, which
           "mps" lacks: it then runs on the CPU
         - "GPU_device_index" : int — explicit CUDA device index
+        - "GPU_precision" : "mixed"/"double"; default = "mixed". For ``linalg_mode="Chol"``, the default, and
+          at least 1000 points: "mixed" factors K + V in float32, several times faster and with a quarter of the
+          memory, and corrects the results in float64; where that is not accurate enough, float64 takes over by
+          itself. "double" does everything in float64. See :py:mod:`fvgp.gp_mixed`
 
         Kronecker mode (``multi_task_mode='kronecker'``):
 
