@@ -29,7 +29,7 @@ line records the commit and a mark of the local changes. A run can be stopped at
 
 | profile | regression | loops | limit | time, one version and the competitors |
 |---|---|---|---|---|
-| `quick` | 8 problems, n = 200 and 1000, 2 seeds; 3 with 5000 | 2 optimizations, 1 mapping | 60 s | QUICK |
+| `quick` | 8 problems, n = 200 and 1000, 2 seeds; 3 with 5000 | 2 optimizations, 1 mapping | 60 s | about an hour (4 cores) |
 | `standard` | 22 problems, n = 200 to 100 000, 2 seeds, 3 noise levels | 6 optimizations, 5 mappings | 300 s | a night or more |
 | `full` | 30 problems, n = 50 to 1 000 000, 5 seeds | 6 optimizations with 20 seeds | 1800 s | days |
 

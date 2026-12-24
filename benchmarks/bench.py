@@ -132,7 +132,8 @@ for name in ("fvgp gpcam numpy scipy scikit-learn torch gpytorch botorch gpboost
     elif "dir_info" in url:
         folder = url2pathname(urlparse(url["url"]).path)
         def git(*a): return subprocess.run(["git", "-C", folder, *a], capture_output=True).stdout
-        out[name] = git("rev-parse", "HEAD").decode().strip()[:9]
+        # the last commit that changed the library: one that changes a test or this benchmark measures nothing new
+        out[name] = git("log", "-1", "--format=%H", "--", name).decode().strip()[:9]
         changed = git("diff", "HEAD", "--", name) + git("ls-files", "-o", "--exclude-standard", "--", name)
         if changed: out[name] += "+" + hashlib.sha1(changed).hexdigest()[:6]
 print(json.dumps(out))
