@@ -24,6 +24,8 @@ So n costs one pass; everything after depends on the grid.
 | 1 000 000 | 1022 | 0.05 | 50 s | 11.8 s | 4.2 GB |
 | 1 000 000 | 510 | 0.0001 | 46 s | 2.7 s | 1.4 GB |
 
+On a Windows 11 laptop processor (Intel Core Ultra 5 226V, 8 cores, 4 GB of memory free), the same hyperparameters came out in 20 s for 100 000 points and **38 s for 1 000 000**, with 1.2 GB at the peak.
+
 The peak includes drawing the data, which dominates at 254 and 510 nodes.
 
 ## Error against the exact GP with the same kernel
