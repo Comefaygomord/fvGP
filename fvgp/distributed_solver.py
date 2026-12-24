@@ -42,9 +42,10 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import scipy.sparse as sparse
 from loguru import logger
-from scipy.linalg import cho_solve, cholesky, eigh_tridiagonal, solve_triangular
+from scipy.linalg import cho_solve, cholesky, solve_triangular
 
 from .gp2Scale_covariance import evaluate_kernel, index_dtype_for, ranges
+from .gp_lin_alg import lanczos_eigh
 
 DISTRIBUTED_MODE = "distributedCG"
 
@@ -654,5 +655,5 @@ def _quadrature(alpha, beta, n):
     alpha, beta = np.array(alpha), np.array(beta)
     diagonal = 1.0 / alpha
     diagonal[1:] += beta[1:] / alpha[:-1]
-    eigenvalues, vectors = eigh_tridiagonal(diagonal, np.sqrt(beta[1:]) / alpha[:-1])
+    eigenvalues, vectors = lanczos_eigh(diagonal, np.sqrt(beta[1:]) / alpha[:-1])
     return n * float(vectors[0] ** 2 @ np.log(np.maximum(eigenvalues, 1e-300)))

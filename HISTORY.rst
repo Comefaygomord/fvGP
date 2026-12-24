@@ -97,6 +97,9 @@ Changes
 Bug fixes
 ~~~~~~~~~
 
+* The stochastic log-determinant could stop with "stemr did not converge" with older scipy (seen with
+  1.15, the last one for Python 3.10). It now falls back to a slower, more robust eigenvalue solver.
+
 * A GP with ``linalg_mode="sparseLU"`` could not be copied or pickled, which also broke gpCAM's
   ``ask(n > 1)``.
 * Appending data to a GP without gp2Scale whose kernel returns sparse matrices raised a
