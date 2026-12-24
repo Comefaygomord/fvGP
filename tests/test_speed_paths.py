@@ -93,6 +93,7 @@ def test_rank_n_update_inverse_and_quadratic_diagonal():
     A = rng.random((50, 50))
     A = A @ A.T + 5 * np.identity(50)
     L = gp_lin_alg.calculate_Chol_factor(A[:42, :42])
+    assert np.array_equal(L, np.tril(L))
     updated = gp_lin_alg.update_Chol_factor(L, A)
     assert np.allclose(updated, np.linalg.cholesky(A), rtol=1e-12)
     inverse = gp_lin_alg.calculate_inv_from_chol(updated)
@@ -182,6 +183,15 @@ def test_likelihood_on_the_device_matches_the_host():
     # one step on another device: the factor goes through the host
     split = GP(x, y, trial, noise, compute_device="gpu", args={**TORCH_ON_CPU, "Chol_solve_compute_device": "cpu"})
     assert np.allclose(split.neg_log_likelihood_gradient(trial), GP(x, y, trial, noise).neg_log_likelihood_gradient(trial))
+
+
+@pytest.mark.parametrize("n", [1, 512, 1100])
+def test_inverse_on_the_device(n):
+    x = np.random.default_rng(0).random((n, 2))
+    K = kernels.matern_anisotropic_diff1(x, x, np.array([1.0, 0.3, 0.3])) + 0.01 * np.identity(n)
+    engine = {"GPU_engine": "torch", "GPU_device": "cpu"}
+    inverse = gp_dense.DenseFactor.of_matrix(K, "gpu", engine).inverse().numpy()
+    assert np.allclose(inverse, inverse.T, rtol=1e-12) and np.allclose(inverse, np.linalg.inv(K), rtol=1e-9, atol=1e-9)
 
 
 def test_a_factor_is_sent_to_the_device_once_and_freed_with_its_array(monkeypatch):

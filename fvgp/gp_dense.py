@@ -21,6 +21,7 @@ from .gp_lin_alg import (NonPositiveDefiniteError, _device_cholesky, _device_cop
 from .kernels import _map_row_blocks, _points
 
 _DEVICE_ROWS = 2048   # rows per block on the GPU, which bounds the temporaries
+_DEVICE_BLOCK = 512   # size of the diagonal blocks in the inverse on the GPU
 
 
 def device_engine(compute_device, args):
@@ -128,12 +129,37 @@ class DenseFactor:
     def inverse(self):
         """The explicit inverse, symmetric, where the factor is."""
         if self.engine is None: return calculate_inv_from_chol(self.factor, self.compute_device, self.args)
-        if self.engine == "torch":
-            import torch
-            return torch.cholesky_inverse(self.factor)
-        import cupy as cp  # pragma: no cover - needs cupy and a GPU
-        W = _device_triangular_solve(self.factor, cp.eye(len(self.factor)), "cupy")  # pragma: no cover - needs cupy
-        return W.T @ W  # pragma: no cover - needs cupy and a GPU
+        return _device_inverse(self.factor, self.engine, self.args)
+
+
+def _device_inverse(L, engine, args):
+    """(L L^T)^-1 on the GPU, in the memory of one matrix besides L.
+
+    First W = L^-1, by halves: [[A, 0], [B, C]]^-1 = [[A^-1, 0], [-C^-1 B A^-1, C^-1]]. Then the
+    lower half of W^T W, one block row after the other: row i needs only the rows from i on, so it
+    can overwrite W. Both steps are matrix products, which GPUs do best, and take about n^3
+    operations; solving with the identity takes 2 n^3.
+    """
+    xp, new = _array_module(engine, args)
+    n = len(L)
+    W = xp.zeros((n, n), **new)
+
+    def invert(a, b):
+        if b - a <= _DEVICE_BLOCK:
+            W[a:b, a:b] = _device_triangular_solve(L[a:b, a:b], xp.eye(b - a, **new), engine)
+            return
+        m = (a + b) // 2
+        invert(a, m)
+        invert(m, b)
+        W[m:b, a:m] = -(W[m:b, m:b] @ (L[m:b, a:m] @ W[a:m, a:m]))
+
+    invert(0, n)
+    for a in range(0, n, _DEVICE_BLOCK):
+        b = min(a + _DEVICE_BLOCK, n)
+        row = W[a:, a:b].T @ W[a:, :b]
+        W[a:b, :b] = row
+        W[:a, a:b] = row[:, :a].T
+    return W
 
 
 def _is_non_pd(error):

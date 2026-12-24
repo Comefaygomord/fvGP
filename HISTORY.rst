@@ -35,6 +35,8 @@ Changes
   the default kernel, K is computed there as well. A Cholesky factor is sent to the device once
   instead of for every posterior solve, and extended there when data is appended. Apple GPUs,
   which have no double precision, fall back to the CPU with a warning.
+* ``calculate_Chol_factor`` returns zeros above the diagonal with every scipy version; older ones
+  left the values of K + V there.
 * The default gp2Scale kernel on the CPU returns a sparse matrix from a k-d tree search,
   ``fvgp.kernels.wendland_anisotropic_gp2Scale_default``: the same values as before without
   evaluating the zeros.

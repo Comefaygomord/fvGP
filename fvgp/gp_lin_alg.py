@@ -19,7 +19,7 @@ from collections import deque
 import numpy as np
 from loguru import logger
 from scipy import sparse
-from scipy.linalg import cho_factor, cho_solve, lapack, solve_triangular
+from scipy.linalg import cho_factor, cholesky, cho_solve, lapack, solve_triangular
 from scipy.sparse import identity
 from scipy.sparse.linalg import cg, minres, onenormest, splu, spsolve, spsolve_triangular
 
@@ -417,7 +417,7 @@ def calculate_Chol_factor(M, compute_device="cpu", args=None):
     logger.debug(f"calculate_Chol_factor on {compute_device}")
     try:
         if compute_device == "cpu":
-            c, _ = cho_factor(M, lower=True)
+            c = cholesky(M, lower=True)
         elif compute_device == "gpu":
             engine = _double_precision_engine(args)
             if engine is not None:
@@ -429,7 +429,7 @@ def calculate_Chol_factor(M, compute_device="cpu", args=None):
                     "No usable GPU backend found for Cholesky factorization. Falling back to CPU.",
                     stacklevel=2,
                 )
-                c, _ = cho_factor(M, lower=True)
+                c = cholesky(M, lower=True)
         else:
             raise Exception("No valid compute device found. ")
     except (np.linalg.LinAlgError, RuntimeError) as e:
