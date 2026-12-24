@@ -192,6 +192,7 @@ For kernels that are dense only through a low-rank far field. The kernel is an *
 - **U is compressed relative to the noise** (`compress_low_rank_factor`, `args["low_rank_compression_tol"]`, 1e-8). Block CG breaks down on the raw, rank-deficient U.
 - **gp2Scale picks MINRES by itself; pass `linalg_mode="sparseLU"`** where its fill-in fits. The default MINRES tolerance leaves ~1e-3 errors in the posterior mean.
 - **`for_data(x)`** lets a kernel follow the data (`landmarks="all"`/`"cover"`): it returns another object when it changed, `augment_state_data` then returns False and everything is recomputed. The user's object is never mutated.
+- **`neighbors=k`** makes landmark l's radius r·s_l (s_l: distance to its k-th nearest data point), so r is a dimensionless factor and `for_data` recomputes the s_l on every append. `SLEKernel(neighbors=10)` with every point a landmark is the recommended setting: dev/sle_landmarks.md.
 - `exponential_mixture` is a trapezoidal rule on the Gamma-mixture form of the Matérn kernel, valid from w = 0 on, so fixed landmarks need no lower bound on q (Lemma 1 of the plan).
 
 ### Multi-task modes (`GP(..., multi_task_mode=...)`)

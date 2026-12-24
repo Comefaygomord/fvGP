@@ -74,10 +74,10 @@ class SLEKernel:
 
     Parameters
     ----------
-    landmarks : np.ndarray, list, "all" or "cover"
+    landmarks : np.ndarray, list, "all" or "cover", optional
         Landmark positions in the input space, fixed for good: data can be appended as with any
         kernel. See :py:func:`farthest_point_landmarks` and the functions next to it.
-        ``"all"`` makes every data point a landmark, and ``"cover"`` every data point that has
+        ``"all"`` (default) makes every data point a landmark, and ``"cover"`` every data point that has
         no landmark within ``spacing``. These two follow the data: when the landmarks change
         with an append, all of K changes, and ``GP`` recomputes it.
     spacing : float, optional
@@ -90,9 +90,15 @@ class SLEKernel:
         with a k-d tree that never forms the dense matrix.
     ard : bool, optional
         One radius per input dimension; only with the default distance.
+    neighbors : int, optional
+        Adapt the supports to the density of the data: the radius of a landmark becomes r s_l, with
+        s_l the distance from landmark l to its ``neighbors``-th nearest data point (10 works well).
+        Supports are then wide where data is thin, and S has similar numbers of nonzeros in every
+        row. r is a dimensionless factor. The s_l follow the data: whenever an append changes one,
+        ``GP`` recomputes K. ``SLEKernel(neighbors=10)`` was the best choice in dev/sle_landmarks.md.
     """
 
-    def __init__(self, landmarks, spacing=None, nu=1.5, distance=None, ard=False):
+    def __init__(self, landmarks="all", spacing=None, nu=1.5, distance=None, ard=False, neighbors=None):
         if nu not in _NU: raise ValueError(f"nu must be one of {_NU}, not {nu}.")
         if ard and distance is not None: raise ValueError("ard=True needs the default, Euclidean distance.")
         self.rule = landmarks if isinstance(landmarks, str) else None
@@ -100,7 +106,9 @@ class SLEKernel:
             raise ValueError(f"landmarks must be positions, 'all' or 'cover', not {landmarks!r}.")
         if (self.rule == "cover") != (spacing is not None):
             raise ValueError("landmarks='cover' needs a spacing, and nothing else does.")
+        if neighbors is not None and neighbors < 1: raise ValueError("neighbors must be a positive integer.")
         self.landmarks = None if self.rule else landmarks
+        self.neighbors, self.scales = neighbors, None
         self.spacing, self.nu, self.distance, self.ard = spacing, nu, distance, ard
         self.omega, self.tau = exponential_mixture(nu)
 
@@ -128,16 +136,25 @@ class SLEKernel:
         return hyperparameters[0] * _kappa(w, self.nu)
 
     def for_data(self, x):
-        """This kernel if its landmarks fit the data ``x``, else a copy whose landmarks do."""
-        if self.rule is None: return self
-        if self.rule == "cover":
-            landmarks = cover_landmarks(x, self.spacing, self.landmarks, self.distance)
+        """This kernel if its landmarks and scales fit the data ``x``, else a copy whose do."""
+        if self.rule is None: landmarks = self.landmarks
+        elif self.rule == "cover": landmarks = cover_landmarks(x, self.spacing, self.landmarks, self.distance)
         else: landmarks = x
+        scales = None if self.neighbors is None else self._scales(landmarks, x)
         if self.landmarks is not None and len(landmarks) == len(self.landmarks) and \
+                np.array_equal(scales, self.scales) and \
                 all(np.array_equal(a, b) for a, b in zip(landmarks, self.landmarks)): return self
         kernel = copy.copy(self)
-        kernel.landmarks = landmarks
+        kernel.landmarks, kernel.scales = landmarks, scales
         return kernel
+
+    def _scales(self, landmarks, x):
+        """Distance from every landmark to its ``neighbors``-th nearest data point, itself not counted."""
+        k = min(self.neighbors + 1, len(x))
+        if self.distance is None: scales = cKDTree(x).query(landmarks, k=[k])[0][:, 0]
+        else: scales = np.partition(_distances(landmarks, x, self.distance), k - 1, axis=1)[:, k - 1]
+        # repeated points would give a support of radius zero
+        return np.maximum(scales, 1e-6 * np.max(scales) or 1.0)
 
     # ---- hyperparameters ---------------------------------------------------------------
     def n_hyperparameters(self, input_dim=1):
@@ -150,16 +167,28 @@ class SLEKernel:
         nearest landmark (for ``"all"`` to its nearest other data point), so that no data point is
         outside every support, and ends at the largest distance from a landmark. The upper end is
         generous; lower it to bound the number of nonzeros of S, which is what decides the cost.
+        With ``neighbors`` all of this is in units of the scales s_l.
         """
         kernel = self.for_data(x)
         variance = float(np.var(y)) or 1.0
         nearest = nearest_landmark_distance(x, kernel.landmarks, self.distance, exclude_self=self.rule == "all")
         # from one landmark, the triangle inequality gives half the largest distance at least
         largest = float(np.max(_distances(x, kernel.landmarks[:1], self.distance)))
+        if kernel.scales is not None:
+            nearest = kernel._nearest_in_scales(x)
+            largest /= float(np.min(kernel.scales))
         lower = max(1.05 * float(np.max(nearest)), 1e-3 * largest)
         radius = [lower, max(2.0 * largest, 2.0 * lower)]
         return np.array([[1e-2 * variance, 1e2 * variance], [5e-2, 5e1], [1e-1, 1e1]]
                         + [radius] * (self.n_hyperparameters(np.shape(x)[1]) - 3 if self.ard else 1))
+
+    def _nearest_in_scales(self, x):
+        """min over the landmarks of distance / s_l, for every point, in chunks of 1000 points. The
+        landmark a point itself is does not count for ``"all"``."""
+        k = 1 if self.rule == "all" and len(self.landmarks) > 1 else 0
+        return np.concatenate([
+            np.partition(_distances(x[i:i + 1000], self.landmarks, self.distance) / self.scales, k, axis=1)[:, k]
+            for i in range(0, len(x), 1000)])
 
     # ---- embedding ---------------------------------------------------------------------
     def _embed(self, x, hyperparameters):
@@ -168,14 +197,24 @@ class SLEKernel:
         if self.landmarks is None:
             raise ValueError(f"The landmarks {self.rule!r} are chosen from the data: use the kernel in a GP, "
                              "or for_data(x).")
+        if self.neighbors is not None and self.scales is None:
+            raise ValueError("The scales of the supports come from the data: use the kernel in a GP, or for_data(x).")
         shape = (len(x), len(self.landmarks))
-        if self.distance is None:
+        if self.distance is None and self.scales is not None:
+            scale = np.asarray(hyperparameters[3:3 + np.shape(x)[1]]) if self.ard else radius
+            points, centers = np.asarray(x) / scale, np.asarray(self.landmarks) / scale
+            near = cKDTree(points).query_ball_point(centers, self.scales)
+            j = np.repeat(np.arange(len(near)), [len(a) for a in near])
+            i = np.concatenate([np.asarray(a, dtype=int) for a in near])
+            u = np.sum((points[i] - centers[j]) ** 2, axis=1) / self.scales[j] ** 2
+        elif self.distance is None:
             scale = np.asarray(hyperparameters[3:3 + np.shape(x)[1]]) if self.ard else radius
             pairs = cKDTree(np.asarray(x) / scale).sparse_distance_matrix(
                 cKDTree(np.asarray(self.landmarks) / scale), 1.0, output_type="ndarray")
             i, j, u = pairs["i"], pairs["j"], pairs["v"] ** 2
         else:
-            u = (np.asarray(self.distance(x, self.landmarks)) / radius) ** 2
+            u = np.asarray(self.distance(x, self.landmarks)) / radius
+            u = (u if self.scales is None else u / self.scales) ** 2
             i, j = np.nonzero(u < 1.0)
             u = u[i, j]
         inside = u < 1.0

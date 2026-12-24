@@ -18,7 +18,8 @@ Changes
   Kronecker mode, under gp2Scale too, whose workers only see S. Such a GP's ``K`` property is S.
   Gradients are central differences of the likelihood and need an exact log-determinant.
 * ``fvgp.sle.SLEKernel``: the sparse landmark embedding kernel in that form, for any distance
-  measure, with functions to choose the landmarks.
+  measure, with functions to choose the landmarks. ``SLEKernel(neighbors=10)``, supports as wide
+  as the data around them is thin, was the most accurate choice in dev/sle_landmarks.md.
 * A kernel with a method ``for_data(x)`` can follow the data: when it returns another kernel
   after an append, K is recomputed in full instead of augmented.
 
