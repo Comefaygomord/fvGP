@@ -48,7 +48,7 @@ class GPprior:
                               "I will use an anisotropic Wendland kernel for now.",
                               stacklevel=2)
                 if self.compute_device == "cpu":
-                    kernel = wendland_anisotropic_gp2Scale_cpu
+                    kernel = wendland_anisotropic_gp2Scale_default
                 elif self.compute_device == "gpu":
                     kernel = wendland_anisotropic_gp2Scale_gpu
             if not self.compute_workers:  # pragma: no cover - needs a worker-less client
@@ -305,6 +305,32 @@ class GPprior:
         else:
             return self._dk_dh(x1, x2, hyperparameters)
 
+    @property
+    def default_kernel(self):
+        """Whether kernel and kernel gradient are the default, anisotropic Matern ones."""
+        return self.kernel is GPprior._default_kernel and \
+            self._dk_dh is GPprior._default_kernel_analytical_gradient
+
+    def hyperparameter_gradient(self, x, hyperparameters, G):
+        """``sum_ij G_ij dK_ij/dh`` for every hyperparameter h and a symmetric matrix ``G``.
+
+        The kernel part of dL/dh with G = dL/dK. One derivative matrix is held at a time, unless
+        the user's ``kernel_function_grad`` returns them all at once; the default kernel needs none.
+        """
+        if self.default_kernel: return matern_anisotropic_diff1_contraction(x, hyperparameters, G)
+        directions = range(len(hyperparameters))
+        if self.gradient_per_direction: derivatives = (self.dk_dh(x, x, hyperparameters, i) for i in directions)
+        elif self.user_kernel_grad:
+            derivatives = self.dk_dh(x, x, hyperparameters)
+            assert len(derivatives) == len(hyperparameters), "one kernel derivative per hyperparameter is needed"
+        else: derivatives = (self._dkernel_dh(x, x, i, hyperparameters) for i in directions)
+        gradient = np.zeros(len(hyperparameters))
+        for i, dK in zip(directions, derivatives):
+            assert np.shape(dK) == np.shape(G), "a kernel derivative must have the shape of K"
+            if issparse(dK): gradient[i] = dK.multiply(G).sum()
+            else: gradient[i] = np.einsum('ij,ij->', G, dK)
+        return gradient
+
     def dm_dh(self, x_data, hyperparameters):
         return self._dm_dh(x_data, hyperparameters)
 
@@ -541,12 +567,7 @@ class GPprior:
         Covariance matrix : np.ndarray
         """
         logger.debug("Default kernel in use.")
-        hps = hyperparameters
-        distance_matrix = np.zeros((len(x1), len(x2)))
-        for i in range(len(x1[0])):
-            distance_matrix += abs(np.subtract.outer(x1[:, i], x2[:, i]) / hps[1 + i]) ** 2
-        distance_matrix = np.sqrt(distance_matrix)
-        return hps[0] * matern_kernel_diff1(distance_matrix, 1)
+        return matern_anisotropic_diff1(x1, x2, hyperparameters)
 
     def _default_kronecker_kernel(self, x1, x2, hyperparameters):
         """The default kernel in Kronecker mode: [default Matern on x, Matern on the flat output index].
@@ -580,20 +601,7 @@ class GPprior:
 
     @staticmethod
     def _default_kernel_analytical_gradient(x1, x2, hyperparameters):
-        gradient = np.zeros((len(hyperparameters), len(x1), len(x2)))
-        hps = hyperparameters
-        dm = np.zeros((len(x1), len(x2)))
-        for i in range(len(x1[0])): dm += abs(np.subtract.outer(x1[:, i], x2[:, i]) / hps[1 + i]) ** 2
-        dm = np.sqrt(dm)
-
-        non_zero_ind = np.where(dm != 0.0)
-        for direction in range(len(x1[0])):
-            dddh = np.zeros(dm.shape)
-            dddh[non_zero_ind] = -abs(np.subtract.outer(x1[:, direction], x2[:, direction]))[non_zero_ind] ** 2 / (
-                    hps[direction + 1] ** 3 * dm[non_zero_ind])
-            gradient[direction + 1] = hps[0] * matern_kernel_diff1_grad(dm, dddh)
-        gradient[0] = matern_kernel_diff1(dm, 1)
-        return gradient
+        return matern_anisotropic_diff1_grad(x1, x2, hyperparameters)
 
     def _dkernel_dh(self, x1, x2, direction, hyperparameters):
         new_hyperparameters1 = np.array(hyperparameters)

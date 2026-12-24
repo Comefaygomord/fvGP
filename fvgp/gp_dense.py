@@ -1,0 +1,176 @@
+"""One dense marginal-likelihood evaluation, on the CPU or entirely on the GPU.
+
+Training needs K + V at trial hyperparameters for three things: the solve (K+V)^-1 (y - m), the
+log-determinant, and, for the gradient, the matrix
+
+    G = dL/dK = 1/2 ((K+V)^-1 - alpha alpha^T),   dL/dh = sum_ij G_ij dK_ij/dh.
+
+G is the same for every hyperparameter, so the gradient costs one explicit inverse, O(N^3), and
+then O(N^2) per hyperparameter; solving with every dK/dh would be O(N^3) each.
+
+:py:class:`DenseFactor` holds the Cholesky factor and derives these from it. On the GPU the factor
+never leaves the device: only y - m goes there and (K+V)^-1 (y - m) and the gradient come back.
+With the default kernel even K is computed there; any other kernel's K is sent once.
+"""
+import numpy as np
+
+from .gp_lin_alg import (NonPositiveDefiniteError, _device_cholesky, _device_copy, _device_triangular_solve,
+                         _double_precision_engine, _non_pd_message, _normalize_args, _to_device, _to_host,
+                         calculate_Chol_factor, calculate_Chol_logdet, calculate_Chol_solve,
+                         calculate_inv_from_chol)
+from .kernels import _map_row_blocks, _points
+
+_DEVICE_ROWS = 2048   # rows per block on the GPU, which bounds the temporaries
+
+
+def device_engine(compute_device, args):
+    """The GPU engine if every Cholesky step is to run on the GPU, else None: with the steps split
+    between the devices (``args["Chol_solve_compute_device"]``, ...) the factor has to travel anyway."""
+    args = _normalize_args(args)
+    steps = ("Chol_factor_compute_device", "Chol_solve_compute_device", "Chol_logdet_compute_device")
+    if any(args.get(step, compute_device) != "gpu" for step in steps): return None
+    return _double_precision_engine(args)
+
+
+def _array_module(engine, args):
+    """The module of the engine, and the keyword arguments that make a float64 array on its device."""
+    if engine == "torch":
+        import torch
+        from .gp_lin_alg import _torch_gpu_device
+        return torch, {"dtype": torch.float64, "device": _torch_gpu_device(args)}
+    import cupy  # pragma: no cover - needs cupy and a GPU
+    return cupy, {"dtype": cupy.float64}  # pragma: no cover - needs cupy and a GPU
+
+
+def _distance_blocks(x, length_scales, xp):
+    """(start, end, sqrt(3) * scaled distances of rows start:end to all rows) for the points ``x``."""
+    for a in range(0, len(x), _DEVICE_ROWS):
+        block = x[a:a + _DEVICE_ROWS]
+        squared = 0.0
+        for i, length in enumerate(length_scales):
+            difference = (block[:, i][:, None] - x[:, i][None, :]) / float(length)
+            squared = squared + difference * difference
+        yield a, a + len(block), xp.sqrt(3.0 * squared)
+
+
+def _device_matern_factor(x, hyperparameters, V, engine, args):
+    """Cholesky factor of the default kernel plus the noise ``V``, computed on the GPU."""
+    xp, new = _array_module(engine, args)
+    x, _, length_scales = _points(x, x, hyperparameters[1:])
+    x = _to_device(x, engine, args)
+    KV = xp.empty((len(x), len(x)), **new)
+    for a, b, d in _distance_blocks(x, length_scales, xp):
+        KV[a:b] = float(hyperparameters[0]) * (1.0 + d) * xp.exp(-d)
+    diagonal = xp.arange(len(x))
+    KV[diagonal, diagonal] += _to_device(np.asarray(V, dtype=float), engine, args)
+    return _device_cholesky(KV, engine)
+
+
+def _device_matern_contraction(x, hyperparameters, G, engine, args):
+    """:py:func:`fvgp.kernels.matern_anisotropic_diff1_contraction` on the GPU."""
+    xp, _ = _array_module(engine, args)
+    x, _, length_scales = _points(x, x, hyperparameters[1:])
+    x = _to_device(x, engine, args)
+    gradient = np.zeros(len(hyperparameters))
+    for a, b, d in _distance_blocks(x, length_scales, xp):
+        W = G[a:b] * xp.exp(-d)
+        gradient[0] += float((W * (1.0 + d)).sum())
+        for i, length in enumerate(length_scales):
+            difference = x[a:b, i][:, None] - x[:, i][None, :]
+            gradient[i + 1] += 3.0 * hyperparameters[0] / length ** 3 * float((W * difference * difference).sum())
+    return gradient
+
+
+class DenseFactor:
+    """Cholesky factor of K + V, on the host (``engine`` None) or on the GPU."""
+
+    def __init__(self, factor, engine, compute_device, args):
+        self.factor, self.engine, self.compute_device, self.args = factor, engine, compute_device, args
+
+    @classmethod
+    def of_matrix(cls, KV, compute_device="cpu", args=None):
+        engine = device_engine(compute_device, args)
+        if engine is None: return cls(calculate_Chol_factor(KV, compute_device, args), None, compute_device, args)
+        try:
+            return cls(_device_cholesky(_to_device(KV, engine, args), engine), engine, compute_device, args)
+        except Exception as e:
+            if _is_non_pd(e): raise NonPositiveDefiniteError(_non_pd_message(KV, e)) from e
+            raise
+
+    @classmethod
+    def of_default_kernel(cls, x, hyperparameters, V, engine, args=None):
+        """K + V for the default kernel and a noise vector, never formed on the host."""
+        try:
+            return cls(_device_matern_factor(x, hyperparameters, V, engine, args), engine, "gpu", args)
+        except Exception as e:
+            if _is_non_pd(e):
+                raise NonPositiveDefiniteError(f"Cholesky factorization failed: K + V is not positive definite "
+                                               f"to working precision; add noise or remove near-duplicate "
+                                               f"points. Original linear-algebra error: {e}") from e
+            raise
+
+    @classmethod
+    def of_factor(cls, factor, compute_device="cpu", args=None):
+        """From an existing factor on the host."""
+        engine = device_engine(compute_device, args)
+        if engine is not None: factor = _device_copy(factor, engine, args)
+        return cls(factor, engine, compute_device, args)
+
+    def solve(self, b):
+        if self.engine is None: return calculate_Chol_solve(self.factor, b, self.compute_device, self.args)
+        y = _device_triangular_solve(self.factor, _to_device(np.array(b, dtype=float), self.engine, self.args), self.engine)
+        return _to_host(_device_triangular_solve(self.factor, y, self.engine, transposed=True), self.engine)
+
+    def logdet(self):
+        if self.engine is None: return calculate_Chol_logdet(self.factor, self.compute_device, self.args)
+        return 2.0 * float(np.sum(np.log(_to_host(self.factor.diagonal(), self.engine))))
+
+    def inverse(self):
+        """The explicit inverse, symmetric, where the factor is."""
+        if self.engine is None: return calculate_inv_from_chol(self.factor, self.compute_device, self.args)
+        if self.engine == "torch":
+            import torch
+            return torch.cholesky_inverse(self.factor)
+        import cupy as cp  # pragma: no cover - needs cupy and a GPU
+        W = _device_triangular_solve(self.factor, cp.eye(len(self.factor)), "cupy")  # pragma: no cover - needs cupy
+        return W.T @ W  # pragma: no cover - needs cupy and a GPU
+
+
+def _is_non_pd(error):
+    """Whether a factorization failed because of the matrix, and not, say, for lack of GPU memory."""
+    return isinstance(error, np.linalg.LinAlgError) or type(error).__name__ in ("LinAlgError", "_LinAlgError")
+
+
+class LikelihoodDerivative:
+    """2 dL/dK = (K+V)^-1 - B B^T / k for the k columns ``B`` of (K+V)^-1 (y - m), with L the negative
+    log marginal likelihood averaged over the columns. Overwrites ``inverse``."""
+
+    def __init__(self, inverse, B, engine=None, args=None):
+        self.engine, self.args = engine, args
+        self._host_G = None
+        if engine is None:
+            def subtract(a, b):
+                for column in B.T: inverse[a:b] -= np.multiply.outer(column[a:b] / B.shape[1], column)
+            _map_row_blocks(subtract, *inverse.shape)
+            self.G = inverse
+        else:
+            B = _to_device(np.array(B, dtype=float), engine, args)
+            inverse -= B @ B.T / B.shape[1]
+            self.G = inverse
+
+    def default_kernel_gradient(self, x, hyperparameters):
+        """``sum G dK/dh`` for the default kernel on the GPU."""
+        return _device_matern_contraction(x, hyperparameters, self.G, self.engine, self.args)
+
+    @property
+    def host_G(self):
+        if self.engine is None: return self.G
+        if self._host_G is None: self._host_G = _to_host(self.G, self.engine)
+        return self._host_G
+
+    def noise_gradient(self, dV):
+        """``sum G dV/dh``, for a derivative given as a vector (the diagonal) or as a matrix."""
+        if not np.any(dV): return 0.0
+        if np.ndim(dV) == 2: return float(np.einsum('ij,ij->', self.host_G, dV))
+        diagonal = self.G.diagonal() if self.engine is None else _to_host(self.G.diagonal(), self.engine)
+        return float(diagonal @ dV)

@@ -10,14 +10,16 @@ with ILU, incomplete Cholesky, block Jacobi, additive Schwarz, and AMG
 backends, along with a block conjugate-gradient solver for multi-RHS systems.
 """
 import importlib
+import importlib.util
 import time
 import warnings
+import weakref
 from collections import deque
 
 import numpy as np
 from loguru import logger
 from scipy import sparse
-from scipy.linalg import cho_factor, cho_solve, solve_triangular
+from scipy.linalg import cho_factor, cho_solve, lapack, solve_triangular
 from scipy.sparse import identity
 from scipy.sparse.linalg import cg, minres, onenormest, splu, spsolve, spsolve_triangular
 
@@ -99,6 +101,70 @@ def _torch_gpu_device(args=None):
         return torch.device("mps")
 
     return None
+
+
+def _double_precision_engine(args=None):
+    """The engine for the dense, double-precision GPU linear algebra, or None: :py:func:`get_gpu_engine`,
+    except that Apple's GPUs (MPS) have no float64. Computing in float32 there would silently
+    lose the digits an ill-conditioned K + V needs, so the CPU is used, with a warning."""
+    engine = get_gpu_engine(args)
+    if engine == "torch" and _torch_gpu_device(args).type == "mps":
+        warnings.warn("Apple GPUs (MPS) do not support double precision, which the dense linear algebra "
+                      "of a GP needs. Falling back to the CPU.", stacklevel=3)
+        return None
+    return engine
+
+
+# Copies of Cholesky factors on the GPU, by id of the numpy array; an entry goes with its array.
+# A posterior solve would otherwise send the whole factor to the device, every time.
+_DEVICE_COPIES = {}
+
+
+def _device_copy(array, engine, args=None, copy=None):
+    """``array`` on the GPU, sent there only the first time. The array must not be modified
+    afterwards. ``copy`` registers an existing device copy instead of making one."""
+    device = str(_torch_gpu_device(args)) if engine == "torch" else engine
+    entry = _DEVICE_COPIES.get(id(array))
+    if copy is None and entry is not None and entry[0]() is array and entry[1] == device: return entry[2]
+    if copy is None: copy = _to_device(array, engine, args)
+    key = id(array)
+    _DEVICE_COPIES[key] = (weakref.ref(array, lambda _: _DEVICE_COPIES.pop(key, None)), device, copy)
+    return copy
+
+
+def _to_device(array, engine, args=None):
+    if engine == "torch":
+        import torch
+        return torch.as_tensor(array, device=_torch_gpu_device(args))
+    import cupy as cp  # pragma: no cover - needs cupy and a GPU
+    return cp.asarray(array)  # pragma: no cover - needs cupy and a GPU
+
+
+def _to_host(array, engine):
+    if engine == "torch": return array.detach().cpu().numpy()
+    import cupy as cp  # pragma: no cover - needs cupy and a GPU
+    return cp.asnumpy(array)  # pragma: no cover - needs cupy and a GPU
+
+
+def _device_cholesky(A, engine):
+    """Lower Cholesky factor on the GPU; raises LinAlgError or RuntimeError if A is not positive definite."""
+    if engine == "torch":
+        import torch
+        return torch.linalg.cholesky(A)
+    import cupy as cp  # pragma: no cover - needs cupy and a GPU
+    L = cp.linalg.cholesky(A)  # pragma: no cover - needs cupy and a GPU
+    if not bool(cp.isfinite(cp.diagonal(L)).all()):  # pragma: no cover - cupy returns NaN instead of raising
+        raise np.linalg.LinAlgError("the matrix is not positive definite")
+    return L  # pragma: no cover - needs cupy and a GPU
+
+
+def _device_triangular_solve(L, b, engine, transposed=False):
+    """L^-1 b, or L^-T b, on the GPU."""
+    if engine == "torch":
+        import torch
+        return torch.linalg.solve_triangular(L.T if transposed else L, b, upper=transposed)
+    from cupyx.scipy.linalg import solve_triangular as cp_solve_triangular  # pragma: no cover - needs cupy
+    return cp_solve_triangular(L, b, lower=True, trans=int(transposed))  # pragma: no cover - needs cupy
 
 
 def _cupy_gpu_available():
@@ -200,32 +266,141 @@ def _imate_gpu_enabled():
 # LU
 # --------------------------------------------------------------------------
 
-def calculate_sparse_LU_factor(M, args=None):
-    """Compute the sparse LU factorization of ``M`` via SuperLU."""
+#: sparse_LU_ordering="auto" uses nested dissection from this size on, where it pays for itself
+_NESTED_DISSECTION_MIN_SIZE = 5000
+
+
+class SparseLU:
+    """A sparse factorization ``P M P^T = L U`` with its fill-reducing ordering ``permutation``.
+
+    ``ordering`` (a permutation or None) can be handed to the next factorization of a matrix with
+    a similar pattern. SuperLU objects cannot be pickled or copied; this keeps the permuted
+    matrix, so that a copy factors it again when it is first used.
+    """
+
+    def __init__(self, matrix, options, permutation=None, nnz=None):
+        self.matrix, self.options, self.permutation = matrix, options, permutation
+        self.nnz_ordered = matrix.nnz if nnz is None else nnz   # of the matrix the permutation was made for
+        self._factor = splu(matrix, **options)
+        self._diagonal = None
+
+    @property
+    def factor(self):
+        """scipy's SuperLU object."""
+        if self._factor is None: self._factor = splu(self.matrix, **self.options)
+        return self._factor
+
+    @property
+    def L(self): return self.factor.L
+
+    @property
+    def U(self): return self.factor.U
+
+    @property
+    def diagonal(self):
+        """The pivots, the diagonal of U."""
+        if self._diagonal is None: self._diagonal = self.factor.U.diagonal()
+        return self._diagonal
+
+    @property
+    def ordering(self):
+        return None if self.permutation is None else (self.permutation, self.nnz_ordered)
+
+    def solve(self, b):
+        b = np.asarray(b, dtype=float)
+        if self.permutation is None: return self.factor.solve(b)
+        x = np.empty_like(b)
+        x[self.permutation] = self.factor.solve(b[self.permutation])
+        return x
+
+    def __getstate__(self):
+        return {**self.__dict__, "_factor": None}
+
+
+def nested_dissection_ordering(M):
+    """A fill-reducing elimination order of a symmetric pattern, by METIS (package ``pymetis``)."""
+    import pymetis
+    A = M.tocsr()
+    row = np.repeat(np.arange(A.shape[0]), np.diff(A.indptr))
+    off = A.indices != row
+    pointers = np.concatenate([[0], np.cumsum(np.bincount(row[off], minlength=A.shape[0]))])
+    graph = pymetis.CSRAdjacency(adj_starts=pointers, adjacent=A.indices[off])
+    return np.asarray(pymetis.nested_dissection(graph)[0])
+
+
+def _reusable_ordering(ordering, M):
+    """The cached permutation if it still fits: same size, and a pattern not denser, nor much
+    sparser, than the one it was made for. Any permutation gives the exact result; a poor one
+    only costs fill-in."""
+    if ordering is None: return None
+    permutation, nnz = ordering
+    if len(permutation) != M.shape[0] or not 0.5 * nnz <= M.nnz <= 1.25 * nnz: return None
+    return permutation
+
+
+def calculate_sparse_LU_factor(M, args=None, ordering=None):
+    """Sparse factorization of ``M``, a :py:class:`SparseLU`.
+
+    A covariance matrix is symmetric and positive definite, so elimination needs no pivoting,
+    and the order can be chosen for the pattern of ``M`` alone: nested dissection (METIS) if
+    pymetis is installed and ``M`` is large, else minimum degree on ``M + M^T``. SuperLU's general
+    default, COLAMD with partial pivoting, orders for the pattern of ``M^T M`` and fills in 2-3
+    times more. It is still what is used if ``M`` is not symmetric, or a pivot turns out not to
+    be positive, i.e. ``M`` is not positive definite.
+
+    ``args["sparse_LU_ordering"]``: ``"auto"`` (default), ``"metis"``, ``"mmd"`` or ``"colamd"``.
+    ``ordering``: the ``ordering`` of an earlier factorization, reused if it still fits.
+    """
     assert sparse.issparse(M), "M must be a sparse matrix for LU factorization"
-    logger.debug("calculate_sparse_LU_factor")
-    LU = splu(M.tocsc())
+    choice = _normalize_args(args).get("sparse_LU_ordering", "auto")
+    if choice not in ("auto", "metis", "mmd", "colamd"):
+        raise ValueError(f"args['sparse_LU_ordering'] must be 'auto', 'metis', 'mmd' or 'colamd', not {choice!r}.")
+    M = M.tocsc()
+    st = time.time()
+    if choice != "colamd" and _is_symmetric(M):
+        permutation = None
+        if choice == "metis" or (choice == "auto" and M.shape[0] >= _NESTED_DISSECTION_MIN_SIZE
+                                 and importlib.util.find_spec("pymetis") is not None):
+            permutation = _reusable_ordering(ordering, M)
+            nnz = M.nnz if permutation is None else ordering[1]
+            if permutation is None: permutation = nested_dissection_ordering(M)
+        options = dict(diag_pivot_thresh=0.0, options=dict(SymmetricMode=True),
+                       permc_spec="MMD_AT_PLUS_A" if permutation is None else "NATURAL")
+        try:
+            if permutation is None: LU = SparseLU(M, options)
+            else: LU = SparseLU(M[permutation][:, permutation].tocsc(), options, permutation, nnz)
+            if np.all(LU.diagonal > 0.0):
+                logger.debug("Sparse LU compute time: {} seconds, n={}, fill-in {}.",
+                             time.time() - st, M.shape[0], LU.factor.nnz / M.nnz)
+                return LU
+        except RuntimeError:   # exactly singular without pivoting
+            pass
+        logger.debug("The matrix is not positive definite: sparse LU with partial pivoting instead.")
+    LU = SparseLU(M, {})
+    logger.debug("Sparse LU compute time: {} seconds, n={}.", time.time() - st, M.shape[0])
     return LU
 
 
+def _is_symmetric(M):
+    """Symmetric up to round-off, which is all the pivot-free factorization needs."""
+    difference = M - M.T
+    return difference.nnz == 0 or np.max(np.abs(difference.data)) <= 1e-10 * np.max(np.abs(M.data))
+
+
 def calculate_LU_solve(LU, vec, args=None):
-    """Solve ``M x = vec`` given a pre-computed SuperLU factorization."""
+    """Solve ``M x = vec`` given a pre-computed :py:class:`SparseLU` factorization."""
     assert isinstance(vec, np.ndarray), "vec must be np.ndarray for LU solve"
     if np.ndim(vec) == 1: vec = vec.reshape(len(vec), 1)
-    if vec.dtype != LU.L.dtype:
-        vec = vec.astype(LU.L.dtype, copy=False)
     logger.debug("calculate_LU_solve")
     res = LU.solve(vec)
-    if np.ndim(res) == 1: res = res.reshape(len(res), 1)
     assert np.ndim(res) == 2, "LU solve result must be 2-d"
     return res
 
 
 def calculate_LU_logdet(LU, args=None):
-    """Return log|det M| from a SuperLU factorization via the U diagonal."""
+    """Return log|det M| from a :py:class:`SparseLU` factorization via the U diagonal."""
     logger.debug("calculate_LU_logdet")
-    upper_diag = abs(LU.U.diagonal())
-    logdet = np.sum(np.log(upper_diag))
+    logdet = np.sum(np.log(np.abs(LU.diagonal)))
     assert np.isscalar(logdet), "LU logdet result must be scalar"
     return logdet
 
@@ -244,18 +419,11 @@ def calculate_Chol_factor(M, compute_device="cpu", args=None):
         if compute_device == "cpu":
             c, _ = cho_factor(M, lower=True)
         elif compute_device == "gpu":
-            engine = get_gpu_engine(args)
-            if engine == "torch":  # pragma: no cover
-                import torch
-                device = _torch_gpu_device(args)
-                A = torch.as_tensor(M, device=device)
-                L = torch.linalg.cholesky(A)
-                c = L.detach().cpu().numpy()
-            elif engine == "cupy":  # pragma: no cover
-                import cupy as cp
-                A = cp.asarray(M)
-                L = cp.linalg.cholesky(A)
-                c = cp.asnumpy(L)
+            engine = _double_precision_engine(args)
+            if engine is not None:
+                L = _device_cholesky(_to_device(M, engine, args), engine)
+                c = _to_host(L, engine)
+                _device_copy(c, engine, args, copy=L)
             else:
                 warnings.warn(
                     "No usable GPU backend found for Cholesky factorization. Falling back to CPU.",
@@ -265,6 +433,7 @@ def calculate_Chol_factor(M, compute_device="cpu", args=None):
         else:
             raise Exception("No valid compute device found. ")
     except (np.linalg.LinAlgError, RuntimeError) as e:
+        if "out of memory" in str(e).lower(): raise   # the GPU's, not a property of M
         raise NonPositiveDefiniteError(_non_pd_message(M, e)) from e
     return c
 
@@ -272,18 +441,27 @@ def calculate_Chol_factor(M, compute_device="cpu", args=None):
 def update_Chol_factor(old_chol_factor, new_matrix, compute_device="cpu", args=None):
     """Extend an existing Cholesky factor to cover ``new_matrix`` via rank-n update.
 
-    Note: ``compute_device`` is currently fixed to ``"cpu"`` regardless of the
-    argument; GPU support is not yet wired up for this wrapper.
+    The new rows need one triangular solve, which is fast on the CPU. If the old factor has a
+    copy on the GPU, that copy is extended too, so that only the new rows are sent there.
     """
     assert isinstance(new_matrix, np.ndarray), "new_matrix must be np.ndarray for Cholesky update"
-    compute_device = "cpu"
-    #if "update_Chol_factor_compute_device" in args: compute_device = args["update_Chol_factor_compute_device"]
-    logger.debug(f"update_Chol_factor on {compute_device}")
+    logger.debug("update_Chol_factor")
     size = len(old_chol_factor)
     KV = new_matrix
-    kk = KV[size:, size:]
-    k = KV[size:, 0:size]
-    return cholesky_update_rank_n(old_chol_factor, k.T, kk, compute_device=compute_device, args=args)
+    L = cholesky_update_rank_n(old_chol_factor, KV[size:, 0:size].T, KV[size:, size:], args=args)
+    if compute_device == "gpu" and id(old_chol_factor) in _DEVICE_COPIES:
+        engine = _double_precision_engine(args)
+        if engine is not None:
+            old, new = _device_copy(old_chol_factor, engine, args), _to_device(np.ascontiguousarray(L[size:]), engine, args)
+            if engine == "torch":
+                import torch
+                copy = torch.zeros((len(L), len(L)), dtype=old.dtype, device=old.device)
+            else:  # pragma: no cover - needs cupy and a GPU
+                import cupy as cp
+                copy = cp.zeros((len(L), len(L)), dtype=old.dtype)
+            copy[:size, :size], copy[size:] = old, new
+            _device_copy(L, engine, args, copy=copy)
+    return L
 
 
 def calculate_Chol_solve(factor, vec, compute_device="cpu", args=None):
@@ -296,31 +474,19 @@ def calculate_Chol_solve(factor, vec, compute_device="cpu", args=None):
     if "Chol_solve_compute_device" in args: compute_device = args["Chol_solve_compute_device"]
     logger.debug(f"calculate_Chol_solve on {compute_device}")
     if compute_device == "cpu":
-        res = cho_solve((factor, True), vec)
+        res = _host_chol_solve(factor, vec)
     elif compute_device == "gpu":
-        engine = get_gpu_engine(args)
-        if engine == "torch":  # pragma: no cover
-            import torch
-            device = _torch_gpu_device(args)
-            L = torch.as_tensor(factor, device=device)
-            b = torch.as_tensor(vec, device=device)
-            y = torch.linalg.solve_triangular(L, b, upper=False)
-            x = torch.linalg.solve_triangular(L.T, y, upper=True)
-            res = x.detach().cpu().numpy()
-        elif engine == "cupy":  # pragma: no cover
-            import cupy as cp
-            from cupyx.scipy.linalg import solve_triangular as cp_solve_triangular
-            L = cp.asarray(factor)
-            b = cp.asarray(vec)
-            y = cp_solve_triangular(L, b, lower=True)
-            x = cp_solve_triangular(L.T, y, lower=False)
-            res = cp.asnumpy(x)
+        engine = _double_precision_engine(args)
+        if engine is not None:
+            L = _device_copy(factor, engine, args)
+            y = _device_triangular_solve(L, _to_device(vec, engine, args), engine)
+            res = _to_host(_device_triangular_solve(L, y, engine, transposed=True), engine)
         else:
             warnings.warn(
                 "No usable GPU backend found for Cholesky solve. Falling back to CPU.",
                 stacklevel=2,
             )
-            res = cho_solve((factor, True), vec)
+            res = _host_chol_solve(factor, vec)
     else:
         raise Exception("NO valid compute device found. ")
 
@@ -328,32 +494,32 @@ def calculate_Chol_solve(factor, vec, compute_device="cpu", args=None):
     return res
 
 
+def _host_chol_solve(factor, vec):
+    # the factor was checked when it was made; scanning its N^2 entries again would cost more
+    # than the solve itself for a single right-hand side
+    return cho_solve((factor, True), np.asarray_chkfinite(vec), check_finite=False)
+
+
+def calculate_Chol_quadratic_diagonal(factor, k, compute_device="cpu", args=None):
+    """``diag(k^T A^-1 k)`` from the Cholesky factor L of ``A``: the squared column norms of
+    L^-1 k, so one triangular solve instead of two."""
+    args = _normalize_args(args)
+    if "Chol_solve_compute_device" in args: compute_device = args["Chol_solve_compute_device"]
+    engine = _double_precision_engine(args) if compute_device == "gpu" else None
+    if engine is not None:
+        W = _device_triangular_solve(_device_copy(factor, engine, args), _to_device(k, engine, args), engine)
+        return _to_host((W * W).sum(0), engine)
+    W = solve_triangular(factor, np.asarray_chkfinite(k), lower=True, check_finite=False)
+    return np.einsum('ij,ij->j', W, W)
+
+
 def calculate_Chol_logdet(factor, compute_device="cpu", args=None):
     """Return log|det A| = 2 * sum(log(diag(L))) from the Cholesky factor ``L``."""
     args = _normalize_args(args)
     if "Chol_logdet_compute_device" in args: compute_device = args["Chol_logdet_compute_device"]
     logger.debug(f"calculate_Chol_logdet on {compute_device}")
-    if compute_device == "cpu":
-        upper_diag = abs(factor.diagonal())
-        logdet = 2.0 * np.sum(np.log(upper_diag))
-    elif compute_device == "gpu":
-        engine = get_gpu_engine(args)
-        if engine == "torch":  # pragma: no cover
-            import torch
-            device = _torch_gpu_device(args)
-            L = torch.as_tensor(factor, device=device)
-            logdet = 2.0 * torch.sum(torch.log(torch.diag(L))).cpu().item()
-        elif engine == "cupy":  # pragma: no cover
-            import cupy as cp
-            L = cp.asarray(factor)
-            logdet = 2.0 * cp.sum(cp.log(cp.diag(L))).get()
-        else:
-            warnings.warn(
-                "No usable GPU backend found for Cholesky logdet. Falling back to CPU.",
-                stacklevel=2,
-            )
-            upper_diag = abs(factor.diagonal())
-            logdet = 2.0 * np.sum(np.log(upper_diag))
+    if compute_device in ("cpu", "gpu"):   # N logarithms: not worth sending the factor anywhere
+        logdet = 2.0 * np.sum(np.log(np.abs(factor.diagonal())))
     else:
         raise Exception("No valid compute device found. ")
     assert np.isscalar(logdet), "Cholesky logdet result must be scalar"
@@ -1864,16 +2030,19 @@ def cholesky_update_rank_1_cupy(L, b, c):   # pragma: no cover
 
 
 def cholesky_update_rank_n(L, b, c, compute_device="cpu", args=None):
-    """Extend ``L`` by ``b.shape[1]`` columns via sequential rank-1 Cholesky updates."""
-    L_prime = L.copy()
-    for i in range(b.shape[1]):
-        L_prime = cholesky_update_rank_1(
-            L_prime,
-            np.append(b[:, i], c[0:i, i]),
-            c[i, i],
-            compute_device=compute_device,
-            args=args,
-        )
+    """Extend the Cholesky factor ``L`` of A to that of ``[[A, b], [b^T, c]]``, on the CPU."""
+    # With A = L L^T the new rows are W^T with L W = b, and the new corner is the factor of the
+    # Schur complement c - W^T W. All in one go, so that the N x N block is copied once, not per column.
+    n, m = L.shape[0], b.shape[1]
+    W = solve_triangular(L, b, lower=True, check_finite=False)
+    L_prime = np.zeros((n + m, n + m), dtype=L.dtype, order="F")   # the order LAPACK solves with, without a copy
+    L_prime[:n, :n] = L
+    L_prime[n:, :n] = W.T
+    schur = c - W.T @ W
+    try:
+        L_prime[n:, n:] = np.linalg.cholesky(schur)
+    except np.linalg.LinAlgError as e:
+        raise NonPositiveDefiniteError(_rank1_update_non_pd_message(np.linalg.eigvalsh(schur)[0])) from e
     return L_prime
 
 
@@ -1890,7 +2059,7 @@ def calculate_logdet(A, compute_device='cpu', args=None):
         return logdet
     elif compute_device == "gpu":
         try:
-            engine = get_gpu_engine(args)
+            engine = _double_precision_engine(args)
             if engine == "torch":  # pragma: no cover
                 import torch
                 device = _torch_gpu_device(args)
@@ -1939,7 +2108,7 @@ def calculate_inv(A, compute_device='cpu', args=None):
     if compute_device == "cpu":
         return np.linalg.inv(A)
     elif compute_device == "gpu":
-        engine = get_gpu_engine(args)
+        engine = _double_precision_engine(args)
         if engine == "torch":  # pragma: no cover
             import torch
             device = _torch_gpu_device(args)
@@ -1958,10 +2127,29 @@ def calculate_inv(A, compute_device='cpu', args=None):
 def calculate_inv_from_chol(L, compute_device="cpu", args=None):
     """Return A⁻¹ by solving A x = I using the pre-computed Cholesky factor ``L``."""
     logger.debug("calculate_inv_from_chol")
-    if compute_device == "cpu": A_inv = cho_solve((L, True), np.eye(L.shape[0]))
-    elif compute_device == "gpu": A_inv = calculate_Chol_solve(L, np.eye(L.shape[0]), compute_device="gpu", args=args)
-    else: raise Exception("No valid compute device found.")
-    return A_inv
+    if compute_device not in ("cpu", "gpu"): raise Exception("No valid compute device found.")
+    engine = _double_precision_engine(args) if compute_device == "gpu" else None
+    if engine == "torch":
+        import torch
+        return _to_host(torch.cholesky_inverse(_device_copy(L, engine, args)), engine)
+    if engine == "cupy":  # pragma: no cover - needs cupy and a GPU
+        return calculate_Chol_solve(L, np.eye(L.shape[0]), compute_device="gpu", args=args)
+    # LAPACK's potri uses the symmetry: N^3 / 3 * 2 operations instead of 2 N^3 for solving with
+    # the identity. It returns one triangle.
+    A_inv, info = lapack.dpotri(L, lower=1)
+    if info != 0: raise NonPositiveDefiniteError(f"the Cholesky factor is singular (potri info = {info})")
+    return _mirror_lower(A_inv)
+
+
+def _mirror_lower(A, block=512):
+    """Fill the upper triangle of ``A`` with its lower one, in place and in cache-sized blocks."""
+    n = len(A)
+    for i in range(0, n, block):
+        end = min(i + block, n)
+        corner = np.tril(A[i:end, i:end])
+        A[i:end, i:end] = corner + np.tril(corner, -1).T
+        for j in range(end, n, block): A[i:end, j:j + block] = A[j:j + block, i:end].T
+    return A
 
 
 def update_inv(old_inv, new_matrix, compute_device="cpu", args=None):
@@ -1971,9 +2159,10 @@ def update_inv(old_inv, new_matrix, compute_device="cpu", args=None):
     KV = new_matrix
     kk = KV[size:, size:]
     k = KV[size:, 0:size]
-    X = calculate_inv(kk - k @ old_inv @ k.T, compute_device=compute_device, args=args)
-    F = -old_inv @ k.T @ X
-    new_inv = np.block([[old_inv + old_inv @ k.T @ X @ k @ old_inv, F],
+    W = old_inv @ k.T
+    X = calculate_inv(kk - k @ W, compute_device=compute_device, args=args)
+    F = -W @ X
+    new_inv = np.block([[old_inv - F @ W.T, F],
                         [F.T, X]])
     return new_inv
 
@@ -1994,7 +2183,7 @@ def solve(A, b, compute_device='cpu', args=None):
         assert np.ndim(x) == np.ndim(b), "solve result and rhs have mismatched dimensions"
         return x
     elif compute_device == "gpu":  # pragma: no cover
-        engine = get_gpu_engine(args)
+        engine = _double_precision_engine(args)
         if engine == "torch":  # pragma: no cover
             import torch
             device = _torch_gpu_device(args)
@@ -2033,7 +2222,7 @@ def matmul(A, B, compute_device="cpu", args=None):
     if compute_device == "cpu":
         res = A @ B
     elif compute_device == "gpu":
-        engine = get_gpu_engine(args)
+        engine = _double_precision_engine(args)
         target = np.result_type(A, B)
         if engine == "torch":  # pragma: no cover
             import torch
@@ -2070,7 +2259,7 @@ def matmul3(A, B, C, compute_device="cpu", args=None):
     if compute_device == "cpu":
         res = A @ B @ C
     elif compute_device == "gpu":
-        engine = get_gpu_engine(args)
+        engine = _double_precision_engine(args)
         target = np.result_type(A, B, C)
         if engine == "torch":  # pragma: no cover
             import torch

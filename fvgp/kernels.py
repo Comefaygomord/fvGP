@@ -1,5 +1,8 @@
+import functools
 import importlib
+import os
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import scipy.sparse as sparse
@@ -13,6 +16,177 @@ from .gp_lin_alg import (get_gpu_engine as _get_gpu_engine,
                          _torch_gpu_device as _get_torch_gpu_device)
 
 
+# --------------------------------------------------------------------------
+# Dense kernels in blocks of rows. A covariance matrix is far larger than the processor caches,
+# so evaluating a formula on all of it, one operation after the other, spends its time moving
+# temporaries through memory. Blocks of rows that fit the cache avoid that, and since numpy and
+# scipy release the GIL they can be spread over threads. The results do not depend on the
+# number of threads.
+# --------------------------------------------------------------------------
+_BLOCK_ENTRIES = 1 << 19     # 4 MB of float64 per block
+_PARALLEL_ENTRIES = 1 << 18  # below this, one block and no threads
+
+
+def _thread_count():
+    """The threads to use: OMP_NUM_THREADS where it is set (dask sets it to 1 on its workers,
+    which already share the cores among them), else the cores this process may use."""
+    try:
+        return max(1, int(os.environ["OMP_NUM_THREADS"]))
+    except (KeyError, ValueError):
+        pass
+    if hasattr(os, "sched_getaffinity"): return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1  # pragma: no cover - platforms without sched_getaffinity
+
+
+def _map_row_blocks(work, n_rows, n_columns):
+    """``[work(start, end), ...]`` over blocks of rows of an (n_rows x n_columns) matrix, in order."""
+    if n_rows * n_columns <= _PARALLEL_ENTRIES: return [work(0, n_rows)]
+    rows = max(1, _BLOCK_ENTRIES // n_columns)
+    starts = range(0, n_rows, rows)
+    threads = min(_thread_count(), len(starts))
+    if threads == 1: return [work(a, min(a + rows, n_rows)) for a in starts]
+    with ThreadPoolExecutor(threads) as pool:
+        return list(pool.map(lambda a: work(a, min(a + rows, n_rows)), starts))
+
+
+def _in_row_blocks(kernel):
+    """Evaluate an elementwise ``kernel(distance, *scalars)`` of a large matrix in row blocks."""
+    @functools.wraps(kernel)
+    def blocked(distance, *parameters, **named):
+        if not (type(distance) is np.ndarray and distance.ndim == 2 and distance.dtype == np.float64
+                and distance.size > _PARALLEL_ENTRIES
+                and all(np.ndim(p) == 0 for p in (*parameters, *named.values()))):
+            return kernel(distance, *parameters, **named)
+        out = np.empty(distance.shape)
+
+        def work(a, b): out[a:b] = kernel(distance[a:b], *parameters, **named)
+        _map_row_blocks(work, *distance.shape)
+        return out
+    return blocked
+
+
+def _scaled_distances(x1, x2, length_scales=None):
+    """Euclidean distances after dividing every coordinate by its length scale.
+
+    ``seuclidean`` subtracts before it scales. Dividing the points first would lose digits for
+    coordinates far from the origin (time stamps)."""
+    if length_scales is None: return cdist(x1, x2)
+    return cdist(x1, x2, "seuclidean", V=length_scales ** 2)
+
+
+def _points(x1, x2, length_scales=None):
+    """The points as float arrays, and exactly one length scale per dimension."""
+    x1, x2 = np.asarray(x1, dtype=float), np.asarray(x2, dtype=float)
+    if length_scales is None: return x1, x2, None
+    dim = x1.shape[1]
+    length_scales = np.asarray(length_scales, dtype=float)[:dim]
+    if len(length_scales) < dim:
+        raise IndexError(f"{dim} input dimensions need {dim} length scales, got {len(length_scales)}.")
+    return x1, x2, length_scales
+
+
+def _of_distances(x1, x2, length_scales, function=None):
+    """``function(d)`` of the matrix of (scaled) Euclidean distances, block by block."""
+    x1, x2, length_scales = _points(x1, x2, length_scales)
+    out = np.empty((len(x1), len(x2)))
+
+    def work(a, b):
+        d = _scaled_distances(x1[a:b], x2, length_scales)
+        out[a:b] = d if function is None else function(d)
+    _map_row_blocks(work, *out.shape)
+    return out
+
+
+def _matern_diff1_unit(d):
+    """(1 + a) exp(-a) with a = sqrt(3) d; overwrites d."""
+    d *= np.sqrt(3.0)
+    e = np.exp(-d)
+    d += 1.0
+    d *= e
+    return d
+
+
+def matern_anisotropic_diff1(x1, x2, hyperparameters):
+    """
+    Anisotropic Matern kernel of first-order differentiability, the default kernel of a GP.
+
+    Parameters
+    ----------
+    x1 : np.ndarray
+        Numpy array of shape (U x D).
+    x2 : np.ndarray
+        Numpy array of shape (V x D).
+    hyperparameters : np.ndarray
+        Signal variance and one length scale per dimension, D + 1 hyperparameters.
+
+    Return
+    ------
+    Covariance matrix : np.ndarray
+    """
+    def kernel(d):
+        k = _matern_diff1_unit(d)
+        k *= hyperparameters[0]
+        return k
+    return _of_distances(x1, x2, hyperparameters[1:], kernel)
+
+
+def matern_anisotropic_diff1_grad(x1, x2, hyperparameters):
+    """
+    Derivatives of :py:func:`matern_anisotropic_diff1` with respect to its hyperparameters.
+
+    With a = sqrt(3) d, dk/dl_i = 3 s exp(-a) (x1_i - x2_i)^2 / l_i^3: the distance in the
+    denominator of dd/dl_i cancels, so coinciding points need no special case.
+
+    Return
+    ------
+    Derivatives : np.ndarray
+        Shape (len(hyperparameters) x U x V); zero for hyperparameters the kernel does not use.
+    """
+    hps = np.asarray(hyperparameters, dtype=float)
+    x1, x2, length_scales = _points(x1, x2, hps[1:])
+    gradient = np.zeros((len(hps), len(x1), len(x2)))
+
+    def work(a, b):
+        d = _scaled_distances(x1[a:b], x2, length_scales)
+        d *= np.sqrt(3.0)
+        e = np.exp(-d)
+        gradient[0, a:b] = (1.0 + d) * e
+        for i, length in enumerate(length_scales):
+            difference = np.subtract.outer(x1[a:b, i], x2[:, i])
+            gradient[i + 1, a:b] = (3.0 * hps[0] / length ** 3) * e * difference ** 2
+    _map_row_blocks(work, len(x1), len(x2) * len(hps))
+    return gradient
+
+
+def matern_anisotropic_diff1_contraction(x, hyperparameters, G):
+    """
+    ``sum_ij G_ij dk(x_i, x_j)/dh`` for every hyperparameter h of
+    :py:func:`matern_anisotropic_diff1` and a symmetric matrix ``G``, without storing any of the
+    derivatives: O(N^2) memory less per hyperparameter.
+    """
+    hps = np.asarray(hyperparameters, dtype=float)
+    x, _, length_scales = _points(x, x, hps[1:])
+
+    def work(a, b):
+        # rows a:b from column a on; what lies right of the diagonal block counts twice
+        d = _scaled_distances(x[a:b], x[a:], length_scales)
+        d *= np.sqrt(3.0)
+        W = np.exp(-d)
+        W *= G[a:b, a:]
+        W[:, b - a:] *= 2.0
+        d += 1.0
+        result = np.zeros(len(hps))
+        # einsum, not a BLAS dot product: BLAS threads would compete with these
+        result[0] = np.einsum('ij,ij->', W, d)
+        for i, length in enumerate(length_scales):
+            difference = np.subtract.outer(x[a:b, i], x[a:, i])
+            difference *= difference
+            result[i + 1] = 3.0 * hps[0] / length ** 3 * np.einsum('ij,ij->', W, difference)
+        return result
+    return np.sum(_map_row_blocks(work, len(x), len(x)), axis=0)
+
+
+@_in_row_blocks
 def squared_exponential_kernel(distance, length):
     """
     Function for the squared exponential kernel.
@@ -33,6 +207,7 @@ def squared_exponential_kernel(distance, length):
     return kernel
 
 
+@_in_row_blocks
 def squared_exponential_kernel_robust(distance, phi):
     """
     Function for the squared exponential kernel (robust version)
@@ -53,6 +228,7 @@ def squared_exponential_kernel_robust(distance, phi):
     return kernel
 
 
+@_in_row_blocks
 def exponential_kernel(distance, length):
     """
     Function for the exponential kernel.
@@ -74,6 +250,7 @@ def exponential_kernel(distance, length):
     return kernel
 
 
+@_in_row_blocks
 def exponential_kernel_robust(distance, phi):
     """
     Function for the exponential kernel (robust version)
@@ -95,6 +272,7 @@ def exponential_kernel_robust(distance, phi):
     return kernel
 
 
+@_in_row_blocks
 def matern_kernel_diff1(distance, length):
     """
     Function for the Matern kernel, order of differentiability = 1.
@@ -141,6 +319,7 @@ def matern_kernel_diff1_grad(distance, dist_der):
     return kernel_der
 
 
+@_in_row_blocks
 def matern_kernel_diff1_robust(distance, phi):
     """
     Function for the Matern kernel, order of differentiability = 1, robust version.
@@ -163,6 +342,7 @@ def matern_kernel_diff1_robust(distance, phi):
     return kernel
 
 
+@_in_row_blocks
 def matern_kernel_diff2(distance, length):
     """
     Function for the Matern kernel, order of differentiability = 2.
@@ -188,6 +368,7 @@ def matern_kernel_diff2(distance, length):
     return kernel
 
 
+@_in_row_blocks
 def matern_kernel_diff2_robust(distance, phi):
     """
     Function for the Matern kernel, order of differentiability = 2, robust version.
@@ -371,12 +552,8 @@ def wendland_anisotropic(x1, x2, hyperparameters):
     Covariance matrix : np.ndarray
     """
     hps = hyperparameters
-    distance_matrix = np.zeros((len(x1), len(x2)))
-    for i in range(len(x1[0])): distance_matrix += abs(np.subtract.outer(x1[:, i], x2[:, i]) / hps[1 + i]) ** 2
-    d = np.sqrt(distance_matrix)
-    d[d > 1.] = 1.
-    kernel = (1. - d) ** 8 * (32. * d ** 3 + 25. * d ** 2 + 8. * d + 1.)
-    return hps[0] * kernel
+    return _of_distances(x1, x2, hps[1:],
+                         lambda d: _wendland_anisotropic_polynomial(np.minimum(d, 1.0, out=d), hps[0]))
 
 
 def non_stat_kernel(x1, x2, x0, w, l):
@@ -453,9 +630,7 @@ def get_distance_matrix(x1, x2):
     ------
     distance matrix : np.ndarray
     """
-    d = np.zeros((len(x1), len(x2)))
-    for i in range(x1.shape[1]): d += (x1[:, i].reshape(-1, 1) - x2[:, i]) ** 2
-    return np.sqrt(d)
+    return _of_distances(x1, x2, None)
 
 
 def get_anisotropic_distance_matrix(x1, x2, hps):
@@ -476,9 +651,7 @@ def get_anisotropic_distance_matrix(x1, x2, hps):
     ------
     distance matrix : np.ndarray
     """
-    d = np.zeros((len(x1), len(x2)))
-    for i in range(len(x1[0])): d += abs(np.subtract.outer(x1[:, i], x2[:, i]) / hps[i]) ** 2
-    return np.sqrt(d)
+    return _of_distances(x1, x2, hps)
 
 
 def _g(x, x0, w, l):
@@ -517,15 +690,17 @@ def wendland_anisotropic_gp2Scale_cpu(x1, x2, hps):
     ------
     Covariance matrix : np.ndarray
     """
-    distance_matrix = np.zeros((len(x1), len(x2)))
-    for i in range(len(x1[0])): distance_matrix += (np.subtract.outer(x1[:, i], x2[:, i]) / hps[1 + i]) ** 2
-    d = np.sqrt(distance_matrix)
-    d[d > 1.] = 1.
-    return _wendland_anisotropic_polynomial(d, hps[0])
+    return _of_distances(x1, x2, hps[1:],
+                         lambda d: _wendland_anisotropic_polynomial(np.minimum(d, 1.0, out=d), hps[0]))
 
 
 def _wendland_anisotropic_polynomial(d, amplitude):
-    return amplitude * (1. - d) ** 8 * (32. * d ** 3 + 25. * d ** 2 + 8. * d + 1.)
+    # squaring three times and Horner's rule: numpy's ** 8 calls pow() for every entry
+    power = 1. - d
+    power *= power
+    power *= power
+    power *= power
+    return amplitude * power * (((32. * d + 25.) * d + 8.) * d + 1.)
 
 
 def _get_distance_matrix_gpu(x1, x2, device, hps):  # pragma: no cover
@@ -616,25 +791,6 @@ def _warn_gp2scale_sparse_kernel_sorting():
     _GP2SCALE_SPARSE_SORT_WARNING_EMITTED = True
 
 
-def _wendland_triplets_from_neighbor_lists(neighbor_lists):
-    row_parts = []
-    col_parts = []
-    for row_idx, neighbors in enumerate(neighbor_lists):
-        if not neighbors:
-            continue
-        cols = np.asarray(neighbors, dtype=np.int64)
-        row_parts.append(np.full(cols.size, row_idx, dtype=np.int64))
-        col_parts.append(cols)
-
-    if not row_parts:
-        return (
-            np.empty(0, dtype=np.int64),
-            np.empty(0, dtype=np.int64),
-        )
-
-    return np.concatenate(row_parts), np.concatenate(col_parts)
-
-
 def _empty_gp2scale_sparse_block(x1, x2):
     return sparse.coo_matrix((len(x1), len(x2)))
 
@@ -662,63 +818,34 @@ def _wendland_support_aware_cpu_triplets(x1, x2, hps):
     ball in whitened coordinates, so block assembly can be written as a radius
     search rather than dense all-pairs evaluation.
     """
-    if len(x1) == 0 or len(x2) == 0:
-        return (
-            np.empty(0, dtype=float),
-            np.empty(0, dtype=np.int64),
-            np.empty(0, dtype=np.int64),
-        )
-
+    empty = (np.empty(0, dtype=float), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
+    if len(x1) == 0 or len(x2) == 0: return empty
     z1, z2 = _whiten_gp2scale_points(x1, x2, hps)
-    if _gp2scale_whitened_block_distance(z1, z2) > 1.0:
-        return (
-            np.empty(0, dtype=float),
-            np.empty(0, dtype=np.int64),
-            np.empty(0, dtype=np.int64),
-        )
+    if _gp2scale_whitened_block_distance(z1, z2) > 1.0: return empty
 
-    tree1 = cKDTree(z1)
-    tree2 = cKDTree(z2)
-    neighbor_lists = tree1.query_ball_tree(tree2, r=1.0)
-
-    rows, cols = _wendland_triplets_from_neighbor_lists(neighbor_lists)
-    if rows.size == 0:
-        return (
-            np.empty(0, dtype=float),
-            np.empty(0, dtype=np.int64),
-            np.empty(0, dtype=np.int64),
-        )
-
-    diff = z2[cols] - z1[rows]
-    dist_sq = np.sum(diff * diff, axis=1)
-    inside_mask = dist_sq <= 1.0
-    # query_ball_tree already bounds the radius, so this only guards a floating-point edge
-    if not np.all(inside_mask):  # pragma: no cover - defensive
-        rows = rows[inside_mask]
-        cols = cols[inside_mask]
-        dist_sq = dist_sq[inside_mask]
-        if rows.size == 0:
-            return (
-                np.empty(0, dtype=float),
-                np.empty(0, dtype=np.int64),
-                np.empty(0, dtype=np.int64),
-            )
-
-    distances = np.sqrt(np.minimum(dist_sq, 1.0))
-    values = _wendland_anisotropic_polynomial(distances, hps[0])
-    nonzero_mask = values != 0.0
-    if not np.all(nonzero_mask):
-        rows = rows[nonzero_mask]
-        cols = cols[nonzero_mask]
-        values = values[nonzero_mask]
-        if rows.size == 0:
-            return (
-                np.empty(0, dtype=float),
-                np.empty(0, dtype=np.int64),
-                np.empty(0, dtype=np.int64),
-            )
-
+    # one array of pairs; neighbor lists would be Python lists, several times slower
+    pairs = cKDTree(z1).sparse_distance_matrix(cKDTree(z2), 1.0, output_type="ndarray")
+    rows, cols = pairs["i"].astype(np.int64), pairs["j"].astype(np.int64)
+    # The distances again from the original points, as in the dense kernel: whitening first
+    # loses digits for coordinates far from the origin.
+    x1, x2 = np.asarray(x1, dtype=float), np.asarray(x2, dtype=float)
+    dist_sq = np.zeros(len(rows))
+    for i in range(x1.shape[1]): dist_sq += ((x1[rows, i] - x2[cols, i]) / hps[1 + i]) ** 2
+    values = _wendland_anisotropic_polynomial(np.sqrt(np.minimum(dist_sq, 1.0)), hps[0])
+    nonzero = values != 0.0
+    if not np.all(nonzero): rows, cols, values = rows[nonzero], cols[nonzero], values[nonzero]
     return values, rows, cols
+
+
+def wendland_anisotropic_gp2Scale_default(x1, x2, hps):
+    """
+    The default gp2Scale kernel on the CPU: the anisotropic Wendland kernel of
+    :py:func:`wendland_anisotropic_gp2Scale_cpu` as a sparse COO matrix, from a k-d tree search
+    for the pairs within the support. The cost follows the number of nonzeros, and even for a
+    full matrix it is about that of the dense evaluation.
+    """
+    values, rows, cols = _wendland_support_aware_cpu_triplets(x1, x2, hps)
+    return sparse.coo_matrix((values, (rows, cols)), shape=(len(x1), len(x2)))
 
 
 def wendland_anisotropic_gp2Scale_cpu_sparse(x1, x2, hps):
@@ -759,10 +886,8 @@ def _wendland_support_aware_gpu_triplets(x1, x2, hps, args=None):  # pragma: no 
             np.empty(0, dtype=np.int64),
         )
 
-    tree1 = cKDTree(z1)
-    tree2 = cKDTree(z2)
-    neighbor_lists = tree1.query_ball_tree(tree2, r=1.0)
-    rows, cols = _wendland_triplets_from_neighbor_lists(neighbor_lists)
+    pairs = cKDTree(z1).sparse_distance_matrix(cKDTree(z2), 1.0, output_type="ndarray")
+    rows, cols = pairs["i"].astype(np.int64), pairs["j"].astype(np.int64)
     if rows.size == 0:
         return (
             np.empty(0, dtype=float),

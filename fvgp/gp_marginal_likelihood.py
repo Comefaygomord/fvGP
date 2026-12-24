@@ -1,5 +1,9 @@
-import numpy as np
+import contextlib
 import time
+from types import SimpleNamespace
+
+import numpy as np
+from .gp_dense import DenseFactor, LikelihoodDerivative, device_engine
 from .gp_lin_alg import *
 from loguru import logger
 
@@ -21,6 +25,9 @@ class GPMarginalLikelihood:
         # compute_new_KVinvY / compute_new_KVlogdet_KVinvY when
         # args["sparse_krylov_warm_start"] is True.
         self._warm_start_KVinvY = None
+        # the last dense evaluation, kept only inside keep_last_evaluation()
+        self._keep_evaluation = False
+        self._last_evaluation = None
 
 
     ##################################################################
@@ -92,6 +99,17 @@ class GPMarginalLikelihood:
     def kronecker_factor(self):
         return self.kv.kronecker_factor
     
+    @property
+    def Chol_factor(self):
+        return self.kv.Chol_factor
+
+    @property
+    def default_kernel(self):
+        return self.prior.default_kernel
+
+    def hyperparameter_gradient(self, x, hyperparameters, G):
+        return self.prior.hyperparameter_gradient(x, hyperparameters, G)
+
     def _get_KVm(self):
         return self.K, self.V, self.m
 
@@ -104,9 +122,6 @@ class GPMarginalLikelihood:
 
     def compute_mean(self, x_data, hyperparameters):
         return self.prior.compute_mean(x_data, hyperparameters)
-
-    def dk_dh(self, x1, x2, hyperparameters, direction=None):
-        return self.prior.dk_dh(x1, x2, hyperparameters, direction=direction)
 
     def dm_dh(self, x, hyperparameters):
         return self.prior.dm_dh(x, hyperparameters)
@@ -177,6 +192,42 @@ class GPMarginalLikelihood:
         return KVinvY, KVlogdet
 
     ##################################################################################
+    @property
+    def _dense_Cholesky(self):
+        """Whether an evaluation is a dense Cholesky factorization, the case gp_dense handles."""
+        return self.kv_mode in ("Chol", "CholInv") and not (self.gp2Scale or self.kronecker or self.split)
+
+    @contextlib.contextmanager
+    def keep_last_evaluation(self):
+        """Within this context the factorization of the last hyperparameters is kept, so that an
+        optimizer asking for the gradient where it just asked for the likelihood gets it without
+        computing and factoring K again. Data and ``args`` must not change meanwhile."""
+        self._keep_evaluation = True
+        try:
+            yield
+        finally:
+            self._keep_evaluation, self._last_evaluation = False, None
+
+    def _evaluate_dense(self, hyperparameters):
+        """Prior mean, factor of K + V, and (K+V)^-1 (y - m) at trial hyperparameters."""
+        last = self._last_evaluation
+        if last is not None and np.array_equal(last.hyperparameters, hyperparameters): return last
+        self._last_evaluation = last = None   # frees its N x N factor before the next one is made
+        V = self.calculate_V(self.x_data, hyperparameters)
+        m = self.compute_mean(self.x_data, hyperparameters)
+        engine = device_engine(self.compute_device, self.args) if self.compute_device == "gpu" else None
+        if engine is not None and self.default_kernel and isinstance(V, np.ndarray) and np.ndim(V) == 1:
+            factor = DenseFactor.of_default_kernel(self.x_data, hyperparameters, V, engine, self.args)
+        else:
+            K = self.compute_prior_covariance_matrix(self.x_data, hyperparameters)
+            KV = self.addKV(K, V)
+            if sparse.issparse(KV): KV = KV.toarray()
+            factor = DenseFactor.of_matrix(KV, self.compute_device, self.args)
+        KVinvY = factor.solve(self.y_data - self.mean_columns(m)).reshape(self.y_data.shape)
+        evaluation = SimpleNamespace(hyperparameters=np.array(hyperparameters), m=m, factor=factor, KVinvY=KVinvY)
+        if self._keep_evaluation: self._last_evaluation = evaluation
+        return evaluation
+
     def log_likelihood(self, hyperparameters=None):
         """
         Function that computes the marginal log-likelihood
@@ -196,6 +247,15 @@ class GPMarginalLikelihood:
             K, V, m = self._get_KVm()
             KVinvY = self.KVinvY
             KVlogdet = self.logdet_KV
+        elif self._dense_Cholesky:
+            st = time.time()
+            try:
+                evaluation = self._evaluate_dense(hyperparameters)
+                m, KVinvY, KVlogdet = evaluation.m, evaluation.KVinvY, evaluation.factor.logdet()
+            except (np.linalg.LinAlgError, RuntimeError) as e:
+                raise Exception(
+                    f"Linear algebra failed for hyperparameters {hyperparameters}: {e}") from e
+            logger.debug("   Dense likelihood computed after {} seconds.", time.time() - st)
         else:
             st = time.time()
             K = self.compute_prior_covariance_matrix(self.x_data, hyperparameters)
@@ -285,89 +345,76 @@ class GPMarginalLikelihood:
         if self.kronecker: return self._kronecker_neg_log_likelihood_gradient(hyperparameters)
         if self.gp2Scale: raise Exception("Can't compute neg_log_likelihood_gradient for gp2Scale")
         if self.split: return self._split_neg_log_likelihood_gradient(hyperparameters, component)
-        dK_dH = None
-        # "low_rank": every solve below goes through the Woodbury factorization, O(N^2 r) per
-        # hyperparameter instead of the O(N^3) dense solve, and K + V is never formed
-        low_rank = self.kv_mode == "low_rank"
+        KVinvY, inverse, engine, hyperparameters = self._solution_and_inverse(hyperparameters)
+        # The likelihood averages its columns (independent right-hand sides sharing K), so its
+        # gradient averages theirs; `component` selects one. The trace term is the same for all.
+        B = KVinvY if component is None else KVinvY[:, [component]]
+        # dL/dh = 1/2 sum_ij G_ij d(K+V)_ij/dh with the same G for every h
+        derivative = LikelihoodDerivative(inverse, B, engine, self.args)
+        directions = range(len(hyperparameters))
+        try:
+            if engine is not None and self.default_kernel:
+                dL_dH = derivative.default_kernel_gradient(self.x_data, hyperparameters)
+            else:
+                dL_dH = self.hyperparameter_gradient(self.x_data, hyperparameters, derivative.host_G)
+            if self.gradient_per_direction:
+                noise_ders = (self.calculate_V_grad(self.x_data, hyperparameters, direction=i) for i in directions)
+            else:
+                noise_ders = self.calculate_V_grad(self.x_data, hyperparameters)
+                assert np.ndim(noise_ders) == 2 or np.ndim(noise_ders) == 3, \
+                    "noise gradient must be 2-d (diagonal per hyperparameter) or 3-d (full matrix per hyperparameter)"
+                assert len(noise_ders) == len(hyperparameters), "one noise derivative per hyperparameter is needed"
+            for i, noise_der in zip(directions, noise_ders):
+                assert np.ndim(noise_der) == 2 or np.ndim(noise_der) == 1, \
+                    "noise gradient in gradient_per_direction mode must be 1-d (diagonal) or 2-d (full matrix)"
+                dL_dH[i] += derivative.noise_gradient(noise_der)
+        except Exception as e:
+            raise Exception(
+                "The gradient evaluation dK/dh + dNoise/dh was not successful. "
+                "That normally means the combination of gradient_per_direction and definition "
+                "of the gradient function is wrong.") from e
+        dL_dH *= 0.5
 
-        if hyperparameters is None:
-            KVinvY = self.KVinvY
-            K = self.K
-            V = self.V
-            if low_rank: factor = self.low_rank_factor
-            else: KV = self.addKV(K, V)
-            hyperparameters = self.hyperparameters
+        dm_dh = self.dm_dh(self.x_data, hyperparameters)
+        for i in directions:
+            dm = self.mean_columns(dm_dh[i])
+            dL_dm = -np.sum((dm if component is None else dm[:, [component]]) * B) / B.shape[1]
+            # a hyperparameter of the mean is not one of the kernel or the noise
+            if dL_dm != 0.0: dL_dH[i] = dL_dm
+        return dL_dH
+
+    def _solution_and_inverse(self, hyperparameters):
+        """(K+V)^-1 (y - m), a (K+V)^-1 that may be overwritten, the GPU engine if that is on the
+        device, and the hyperparameters: the current state's for None."""
+        current = hyperparameters is None
+        if current: hyperparameters = self.hyperparameters
+        if self._dense_Cholesky:
+            if current:
+                factor, KVinvY = DenseFactor.of_factor(self.Chol_factor, self.compute_device, self.args), self.KVinvY
+            else:
+                evaluation = self._evaluate_dense(hyperparameters)
+                factor, KVinvY = evaluation.factor, evaluation.KVinvY
+            return KVinvY, factor.inverse(), factor.engine, hyperparameters
+
+        if current: K, V, m = self._get_KVm()
         else:
             K = self.compute_prior_covariance_matrix(self.x_data, hyperparameters)
             V = self.calculate_V(self.x_data, hyperparameters)
             m = self.compute_mean(self.x_data, hyperparameters)
-            if low_rank:
-                factor = self.low_rank_factorization(K, V)
-                KVinvY = factor.solve(self.y_data - self.mean_columns(m)).reshape(self.y_data.shape)
-            else:
-                KV = self.addKV(K, V)
-                KVinvY = self.compute_new_KVinvY(KV, m)
-
-        # The likelihood averages its columns (independent right-hand sides sharing K), so its
-        # gradient averages theirs; `component` selects one. The trace term is the same for all.
-        B = KVinvY if component is None else KVinvY[:, [component]]
-        a = None
-        if self.gradient_per_direction is False:
-            try:
-                noise_der = self.calculate_V_grad(self.x_data, hyperparameters)
-                assert np.ndim(noise_der) == 2 or np.ndim(noise_der) == 3, \
-                    "noise gradient must be 2-d (diagonal per hyperparameter) or 3-d (full matrix per hyperparameter)"
-                if np.ndim(noise_der) == 2:
-                    noise_der_V = np.zeros((len(hyperparameters), len(self.x_data), len(self.x_data)))
-                    for i in range(len(hyperparameters)): np.fill_diagonal(noise_der_V[i], noise_der[i])
-                else: noise_der_V = noise_der
-                dK_dH = self.dk_dh(self.x_data, self.x_data, hyperparameters) + noise_der_V
-            except Exception as e:
-                raise Exception(
-                    "The gradient evaluation dK/dh + dNoise/dh was not successful. "
-                    "That normally means the combination of gradient_per_direction and definition "
-                    "of the gradient function is wrong.") from e
-            if low_rank:
-                a = np.array([factor.solve(dK_dH[i]) for i in range(len(hyperparameters))])
-            else:
-                KV = np.array([KV, ] * len(hyperparameters))
-                a = solve(KV, dK_dH, compute_device=self.compute_device)
-        bbT = B @ B.T / B.shape[1]
-        dL_dH = np.zeros((len(hyperparameters)))
-        dL_dHm = np.zeros((len(hyperparameters)))
-        dm_dh = self.dm_dh(self.x_data, hyperparameters)
-
-        for i in range(len(hyperparameters)):
-            dm = self.mean_columns(dm_dh[i])
-            dL_dHm[i] = -np.sum((dm if component is None else dm[:, [component]]) * B) / B.shape[1]
-            if self.gradient_per_direction is False:
-                matr = a[i]
-            else:
-                try:
-                    noise_der = self.calculate_V_grad(self.x_data, hyperparameters, direction=i)
-                    assert np.ndim(noise_der) == 2 or np.ndim(noise_der) == 1, \
-                        "noise gradient in gradient_per_direction mode must be 1-d (diagonal) or 2-d (full matrix)"
-                    if np.ndim(noise_der) == 1:
-                        dK_dH = self.dk_dh(
-                            self.x_data, self.x_data, hyperparameters, direction=i) + np.diag(noise_der)
-                    else:
-                        dK_dH = self.dk_dh(
-                            self.x_data, self.x_data, hyperparameters, direction=i) + noise_der
-                except Exception as e:
-                    raise Exception(
-                        "The gradient evaluation dK/dh + dNoise/dh was not successful. "
-                        "That normally means the combination of gradient_per_direction and definition of "
-                        "the gradient function is wrong.") from e
-                matr = factor.solve(dK_dH) if low_rank else solve(KV, dK_dH, compute_device=self.compute_device)
-            if dL_dHm[i] == 0.0:
-                if self.gradient_per_direction is False:
-                    mtrace = np.einsum('ij,ji->', bbT, dK_dH[i])
-                else:
-                    mtrace = np.einsum('ij,ji->', bbT, dK_dH)
-                dL_dH[i] = - 0.5 * (mtrace - np.trace(matr))
-            else:
-                dL_dH[i] = 0.0
-        return dL_dH + dL_dHm
+        if self.kv_mode == "low_rank":
+            # Woodbury, O(N^2 r), and K + V is never formed
+            factor = self.low_rank_factor if current else self.low_rank_factorization(K, V)
+            KVinvY = self.KVinvY if current else \
+                factor.solve(self.y_data - self.mean_columns(m)).reshape(self.y_data.shape)
+            return KVinvY, np.ascontiguousarray(factor.solve(np.identity(len(KVinvY)))), None, hyperparameters
+        KV = self.addKV(K, V)
+        KVinvY = self.KVinvY if current else self.compute_new_KVinvY(KV, m)
+        if sparse.issparse(KV): KV = KV.toarray()
+        try:
+            factor = DenseFactor.of_matrix(KV, self.compute_device, self.args)
+            return KVinvY, factor.inverse(), factor.engine, hyperparameters
+        except NonPositiveDefiniteError:   # the other modes can work with such a matrix
+            return KVinvY, solve(KV, np.identity(len(KV)), args=self.args), None, hyperparameters
 
     def _split_neg_log_likelihood_gradient(self, hyperparameters, component):
         """Central differences of the likelihood itself, for a split kernel K = S + U U^T.
@@ -503,5 +550,6 @@ class GPMarginalLikelihood:
         self.__dict__.update(state)
         if "_warm_start_KVinvY" not in self.__dict__:
             self._warm_start_KVinvY = None
+        self._keep_evaluation, self._last_evaluation = False, None
 
 

@@ -46,6 +46,9 @@ class GPposterior:
     def KVsolve(self, v):
         return self.kv.solve(v)
 
+    def KV_cross_solve_diagonal(self, k):
+        return self.kv.cross_solve_diagonal(k)
+
     def compute_new_KVinvY(self, KV, m, K=None, V=None, U=None):
         return self.kv.compute_new_KVinvY(KV, m, K=K, V=V, U=U)
 
@@ -204,7 +207,7 @@ class GPposterior:
         for start in range(0, n_pred, chunk_size):
             end = min(start + chunk_size, n_pred)
             k_chunk = self._cross_chunk(k, u, start, end)
-            diagonal[start:end] = np.einsum('ij,ij->j', k_chunk, np.asarray(self.KVsolve(k_chunk)))
+            diagonal[start:end] = self.KV_cross_solve_diagonal(k_chunk)
         return diagonal
 
     ##########################################################

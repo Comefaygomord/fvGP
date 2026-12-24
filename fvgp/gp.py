@@ -1,3 +1,4 @@
+import contextlib
 import warnings
 import weakref
 import numpy as np
@@ -143,7 +144,7 @@ class GP:
         If ``gp2Scale`` is enabled, the default changes to a compactly supported anisotropic
         Wendland kernel instead -- compact support is what makes the covariance matrix sparse.
         Which one is used depends on ``compute_device``:
-        :py:func:`fvgp.kernels.wendland_anisotropic_gp2Scale_cpu` or
+        :py:func:`fvgp.kernels.wendland_anisotropic_gp2Scale_default` or
         :py:func:`fvgp.kernels.wendland_anisotropic_gp2Scale_gpu`.
         See :py:mod:`fvgp.kernels` for those, their support-aware sparse variants, and the
         other built-in kernels.
@@ -500,17 +501,22 @@ class GP:
           to be a good starting guess; the other methods sample non-locally, where a warm
           start is worse than a cold one.
 
+        Sparse LU (``linalg_mode="sparseLU"``):
+
+        - "sparse_LU_ordering" : "auto"/"metis"/"mmd"/"colamd"; default = "auto", nested dissection
+          for large matrices if pymetis is installed, else minimum degree
+
         Cholesky compute-device routing:
 
         - "Chol_factor_compute_device" : str; default = "cpu"/"gpu"
-        - "update_Chol_factor_compute_device": str; default = "cpu"/"gpu"
         - "Chol_solve_compute_device" : str; default = "cpu"/"gpu"
         - "Chol_logdet_compute_device" : str; default = "cpu"/"gpu"
 
         GPU backend:
 
         - "GPU_engine" : "torch"/"cupy"; default = first available
-        - "GPU_device" : str; e.g. "cuda:1" or "mps"
+        - "GPU_device" : str; e.g. "cuda:1". The dense linear algebra needs double precision, which
+          "mps" lacks: it then runs on the CPU
         - "GPU_device_index" : int — explicit CUDA device index
 
         Kronecker mode (``multi_task_mode='kronecker'``):
@@ -1475,32 +1481,36 @@ class GP:
         ll_incumbent = self.log_likelihood() if guarded else None
 
         if not asynchronous:
+          # these ask for the gradient where they just asked for the likelihood
+          sharing = self.marginal_likelihood.keep_last_evaluation() if method in ("local", "adam") \
+              else contextlib.nullcontext()
           with sequential_linalg_state(self.args, method):
-            hyperparameters = self.trainer.train(
-                objective_function=objective_function,
-                objective_function_gradient=objective_function_gradient,
-                objective_function_hessian=objective_function_hessian,
-                hyperparameter_bounds=hyperparameter_bounds,
-                init_hyperparameters=init_hyperparameters,
-                # a training callable gets the GP, as documented, not the trainer
-                method=(lambda trainer: method(self)) if callable(method) else method,
-                pop_size=pop_size,
-                tolerance=tolerance,
-                max_iter=max_iter,
-                mcmc_prior=mcmc_prior,
-                mcmc_prop_distrs=mcmc_prop_distrs,
-                mcmc_args=mcmc_args,
-                mcmc_burn_in=mcmc_burn_in,
-                mcmc_break_condition=mcmc_break_condition,
-                mcmc_seed=mcmc_seed,
-                mcmc_log_scale=mcmc_log_scale,
-                n_restarts=n_restarts,
-                bo_args=bo_args,
-                local_optimizer=local_optimizer,
-                global_optimizer=global_optimizer,
-                constraints=constraints,
-                dask_client=dask_client,
-                info=info)
+            with sharing:
+              hyperparameters = self.trainer.train(
+                  objective_function=objective_function,
+                  objective_function_gradient=objective_function_gradient,
+                  objective_function_hessian=objective_function_hessian,
+                  hyperparameter_bounds=hyperparameter_bounds,
+                  init_hyperparameters=init_hyperparameters,
+                  # a training callable gets the GP, as documented, not the trainer
+                  method=(lambda trainer: method(self)) if callable(method) else method,
+                  pop_size=pop_size,
+                  tolerance=tolerance,
+                  max_iter=max_iter,
+                  mcmc_prior=mcmc_prior,
+                  mcmc_prop_distrs=mcmc_prop_distrs,
+                  mcmc_args=mcmc_args,
+                  mcmc_burn_in=mcmc_burn_in,
+                  mcmc_break_condition=mcmc_break_condition,
+                  mcmc_seed=mcmc_seed,
+                  mcmc_log_scale=mcmc_log_scale,
+                  n_restarts=n_restarts,
+                  bo_args=bo_args,
+                  local_optimizer=local_optimizer,
+                  global_optimizer=global_optimizer,
+                  constraints=constraints,
+                  dask_client=dask_client,
+                  info=info)
             self.set_hyperparameters(hyperparameters)
             if guarded:
                 hyperparameters = self._reject_if_not_improved(

@@ -1,6 +1,4 @@
-=======
 History
-=======
 
 This changelog was restarted; for releases before the first entry below, see the
 git history and the release tags.
@@ -22,7 +20,24 @@ Changes
   as the data around them is thin, was the most accurate choice in dev/sle_landmarks.md.
 * A kernel with a method ``for_data(x)`` can follow the data: when it returns another kernel
   after an append, K is recomputed in full instead of augmented.
-
+* **Faster dense GPs, with the same results to about 1e-11.** The default kernel, the distance
+  matrices and the built-in stationary kernels are evaluated in cache-sized blocks of rows, on
+  several threads (``OMP_NUM_THREADS`` is respected). The likelihood gradient forms (K+V)^-1 once
+  instead of solving with every dK/dh, holds one dK/dh at a time, and none for the default kernel.
+  ``train`` with ``local`` or ``adam`` reuses the factorization when the optimizer asks for the
+  gradient at the point whose likelihood it just got. Appending m points is one block update
+  instead of m copies of the factor, and posterior variances need one triangular solve, not two.
+* **Faster** ``linalg_mode="sparseLU"``: the factorization uses that K + V is symmetric and positive
+  definite, and an elimination order made for that, by METIS if ``pymetis`` is installed
+  (``pip install fvgp[fast]``) and by minimum degree otherwise. ``args["sparse_LU_ordering"]`` selects
+  it; ``"colamd"`` is the former behavior, which remains the fallback for other matrices.
+* **GPU**: with ``compute_device="gpu"`` a dense likelihood and its gradient stay on the device; with
+  the default kernel, K is computed there as well. A Cholesky factor is sent to the device once
+  instead of for every posterior solve, and extended there when data is appended. Apple GPUs,
+  which have no double precision, fall back to the CPU with a warning.
+* The default gp2Scale kernel on the CPU returns a sparse matrix from a k-d tree search,
+  ``fvgp.kernels.wendland_anisotropic_gp2Scale_default``: the same values as before without
+  evaluating the zeros.
 * **The default kernel depends on the number of points**: ``kernel_function="auto"`` (or None)
   is the Matern kernel as before, but ``SLEKernel(neighbors=10)`` with ``linalg_mode="sparseLU"`` for
   more than 10000 points in up to 3 dimensions when nothing else is customized, with a warning.
