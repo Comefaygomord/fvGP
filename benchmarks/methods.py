@@ -21,6 +21,8 @@ import numpy as np
 
 METHODS = {}
 START = {"signal": 1., "length": .3, "noise": .05}      # of the matched track
+# Wide, because GPyTorch and GPBoost have no bounds: a bound that is reached would be a different model.
+BOUNDS = {"signal": (1e-3, 1e5), "length": (1e-3, 1e4), "noise": (1e-6, 1.)}
 
 
 class Unsupported(Exception):
@@ -64,7 +66,8 @@ def fvgp_matched(x, y, threads):
     D = x.shape[1]
     yield
     gp = GP(x, y, **_learned_noise(D))
-    gp.train(hyperparameter_bounds=np.array([[1e-2, 1e2]] + [[1e-2, 1e2]] * D + [[1e-6, 1.]]), method="local", n_restarts=1)
+    gp.train(hyperparameter_bounds=np.array([BOUNDS["signal"], *[BOUNDS["length"]] * D, BOUNDS["noise"]]),
+             method="local", n_restarts=1)
     yield _fvgp_predict(gp)
 
 
@@ -115,8 +118,8 @@ def sklearn_gp(x, y, threads):
     from sklearn.gaussian_process import GaussianProcessRegressor
     from sklearn.gaussian_process.kernels import ConstantKernel, Matern, WhiteKernel
     yield
-    kernel = ConstantKernel(START["signal"], (1e-2, 1e2)) * \
-        Matern([START["length"]] * x.shape[1], (1e-2, 1e2), nu=1.5) + WhiteKernel(START["noise"], (1e-6, 1.))
+    kernel = ConstantKernel(START["signal"], BOUNDS["signal"]) * \
+        Matern([START["length"]] * x.shape[1], BOUNDS["length"], nu=1.5) + WhiteKernel(START["noise"], BOUNDS["noise"])
     gp = GaussianProcessRegressor(kernel).fit(x, y)
 
     def predict(xt):
