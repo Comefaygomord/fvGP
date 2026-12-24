@@ -500,3 +500,38 @@ def test_variances_at_many_points_are_the_diagonal_of_the_covariance():
         shapes.clear()
         np.testing.assert_allclose(gp.posterior_covariance(new, variance_only=True)["v(x)"], whole["v(x)"], atol=1e-11)
         assert (150, 150) not in shapes
+
+
+def test_a_gpu_gradient_frees_its_matrices_at_once():
+    """A reference cycle kept two n x n matrices on the GPU per gradient until the garbage collector
+    ran, and training ran out of memory at 10000 points."""
+    torch = pytest.importorskip("torch")
+    import gc
+    import weakref
+    n = 2 * gp_dense._DEVICE_BLOCK + 10
+    x = np.random.default_rng(0).random((n, 2))
+    gc.collect()
+    gc.disable()
+    try:
+        factor = gp_dense.DenseFactor.of_default_kernel(x, np.array([1., .5, .5]), np.full(n, .1), "torch", TORCH_ON_CPU)
+        inverse = factor.inverse()
+        L = factor.factor
+        assert torch.allclose(inverse @ (L @ L.T), torch.eye(n, dtype=torch.float64), atol=1e-8)
+        matrices = [weakref.ref(L), weakref.ref(inverse)]
+        del L, factor, inverse
+        assert [matrix() for matrix in matrices] == [None, None]
+    finally:
+        gc.enable()
+
+
+@pytest.mark.parametrize("columns", [1, 3])
+def test_the_likelihood_derivative_on_the_gpu_path_is_that_of_the_cpu(columns):
+    pytest.importorskip("torch")
+    import torch
+    rng = np.random.default_rng(1)
+    n = gp_dense._DEVICE_BLOCK + 30
+    A, B = rng.random((n, n)), rng.random((n, columns))
+    A = A + A.T
+    host = gp_dense.LikelihoodDerivative(A.copy(), B)
+    device = gp_dense.LikelihoodDerivative(torch.tensor(A), B, "torch", TORCH_ON_CPU)
+    assert np.allclose(device.host_G, host.host_G, rtol=1e-12)
