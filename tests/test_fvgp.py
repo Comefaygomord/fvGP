@@ -302,7 +302,8 @@ def test_single_task_init_basic():
     res = sparse_kernel(1,1)
     res = periodic_kernel(1,1,1)
     wendland_kernel(get_anisotropic_distance_matrix(np.ones((2,2)), np.ones((2,2))+1., np.array([1,1])))
-    sle_kernel(np.ones((2,2)), np.ones((2,2))+1.21, np.array([1,1,1,1]), args = {"x_data": np.random.rand(10,2)})
+    with pytest.warns(FutureWarning, match="fvgp.sle.SLEKernel"):
+        sle_kernel(np.ones((2,2)), np.ones((2,2))+1.21, np.array([1,1,1,1]), args = {"x_data": np.random.rand(10,2)})
     
     a = np.random.rand(10)
     wasserstein_1d(a,a.copy())

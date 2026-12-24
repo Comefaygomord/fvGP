@@ -79,11 +79,15 @@ def test_split_is_the_kernel_and_both_parts_are_psd(dim, nu):
     assert np.allclose(kernel.full(x_pred[-2:], x_pred[-2:], h), h[0], rtol=0, atol=1e-14)
 
 
-def test_it_is_the_existing_sle_kernel():
+def test_it_replaces_the_deprecated_sle_kernel():
+    """The conversion that the deprecation warning of fvgp.kernels.sle_kernel gives."""
     from fvgp.kernels import sle_kernel
     x, _, x_pred, _, _ = _problem(2)
-    ours = SLEKernel(x, nu=np.inf).full(x_pred, x, np.array([1.3, 0.8, 1.2, 0.4]))
-    assert np.allclose(ours, sle_kernel(x_pred, x, np.array([1.3, 0.4, 1.2, 2 * 0.8 ** 2]), {"x_data": x}))
+    amplitude, radius, beta, length_scale = 1.3, 0.4, 1.2, 1.28
+    with pytest.warns(FutureWarning, match="fvgp.sle.SLEKernel"):
+        old = sle_kernel(x_pred, x, np.array([amplitude, radius, beta, length_scale]), {"x_data": x})
+    new = SLEKernel(x, nu=np.inf).full(x_pred, x, np.array([amplitude, np.sqrt(length_scale / 2), beta, radius]))
+    assert np.allclose(new, old)
 
 
 def test_ard_scales_each_input():

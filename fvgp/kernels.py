@@ -1045,7 +1045,12 @@ def bump(d, r, beta=1., ampl=1.):
 
 def sle_kernel(x1, x2, hps, args):
     """
-    Sparse-Landmark-Embedding (SLE) kernel.
+    Sparse-Landmark-Embedding (SLE) kernel. Deprecated: use :py:class:`fvgp.sle.SLEKernel`.
+
+    ``SLEKernel(args["x_data"], nu=np.inf)`` is the same kernel, with its hyperparameters in another
+    order and on another scale: ``[amplitude, radius, beta, length_scale]`` here is
+    ``[amplitude, sqrt(length_scale / 2), beta, radius]`` there. It also works under gp2Scale, which this
+    dense function does not benefit from. This function will be removed in fvGP 5.0.0.
 
     Embeds points via a bump-function basis centered on the training set, then
     applies a squared-exponential kernel on the embedded space.
@@ -1067,6 +1072,11 @@ def sle_kernel(x1, x2, hps, args):
     K : np.ndarray
         Covariance matrix of shape (N1, N2).
     """
+    # FutureWarning rather than DeprecationWarning: the latter is hidden outside __main__
+    warnings.warn("sle_kernel is deprecated and will be removed in fvGP 5.0.0. Use "
+                  "fvgp.sle.SLEKernel(args['x_data'], nu=np.inf), the same kernel with the hyperparameters "
+                  "[amplitude, sqrt(length_scale / 2), beta, radius] instead of "
+                  "[amplitude, radius, beta, length_scale].", FutureWarning, stacklevel=2)
     # Distance to each training point (using all dimensions)
     x_data = args["x_data"]
     d1 = get_distance_matrix(x1, x_data)  # (n1, m) - can be geodesic/non-cnd!
