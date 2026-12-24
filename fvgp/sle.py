@@ -28,8 +28,9 @@ from scipy.special import gammaln
 _NU = (0.5, 1.5, 2.5, np.inf)
 
 # When GP switches from its dense Matern kernel to SLEKernel by itself (dev/sle_crossover.md). Measured on
-# a CPU: not where SLE becomes more accurate, which was never seen, but where the dense GP gets too slow.
-AUTO_MIN_POINTS = 10000
+# a CPU: not where SLE becomes more accurate, which was never seen, but where training takes about as long
+# with both and the dense GP, which needs six times the memory of K, is about to exceed 16 GB.
+AUTO_MIN_POINTS = 15000
 AUTO_MAX_DIM = 3
 PER_ROW = 50            # nonzeros per row of S that the default bounds of such a GP allow
 

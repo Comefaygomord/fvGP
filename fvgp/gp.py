@@ -118,8 +118,9 @@ class GP:
         architecture.
     kernel_function : Callable or str, optional
         ``"auto"`` (the default, same as None), ``"matern"``, ``"sle"``, or a callable.
-        ``"auto"`` is the kernel described below, except for more than 10000 points in up to 3
-        dimensions, where the dense covariance becomes slow: then it is ``"sle"``, with a warning.
+        ``"auto"`` is the kernel described below, except for more than 15000 points in up to 3
+        dimensions, where training the dense GP is slow and needs more than 10 GB of memory: then it
+        is ``"sle"``, with a warning.
         That happens only if ``init_hyperparameters``, ``linalg_mode``, gp2Scale, a GPU and a non-default
         multi-task mode are not used, and it is decided once, at construction.
         ``args["sle_auto_min_points"]`` changes the number of points (``np.inf``: never).
