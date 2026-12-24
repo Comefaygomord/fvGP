@@ -10,6 +10,8 @@ own noise, so for them `noise` is None and the error is measured against held-ou
 import csv
 import io
 import os
+import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -131,7 +133,13 @@ def _kaggle(reference, target, leave_out=()):
     def read():
         request = urllib.request.Request(f"https://www.kaggle.com/api/v1/datasets/download/{reference}",
                                          headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(request, timeout=60) as answer: archive = zipfile.ZipFile(io.BytesIO(answer.read()))
+        for pause in (15, 45, None):
+            try:
+                with urllib.request.urlopen(request, timeout=60) as answer: archive = zipfile.ZipFile(io.BytesIO(answer.read()))
+                break
+            except urllib.error.HTTPError as e:     # 429: too many requests
+                if e.code != 429 or pause is None: raise
+                time.sleep(pause)
         file = next(name for name in archive.namelist() if name.endswith(".csv"))
         lines = list(csv.reader(io.TextIOWrapper(archive.open(file), "utf-8-sig")))
         names = [name.strip() for name in lines[0]]
