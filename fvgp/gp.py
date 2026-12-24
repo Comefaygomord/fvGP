@@ -8,6 +8,7 @@ from scipy.stats import norm
 from .distributed_solver import DISTRIBUTED_MODE
 from .gp_prior import GPprior
 from .gp_data import GPdata
+from .gp_dense import PAIRS_MAX_POINTS
 from .gp_marginal_likelihood import GPMarginalLikelihood
 from .gp_likelihood import GPlikelihood, default_noise_variance
 from .gp_training import GPtraining
@@ -1666,7 +1667,8 @@ class GP:
                           self.y_data[chosen],
                           init_hyperparameters=np.array(init_hyperparameters, dtype=float),
                           noise_variances=None if noise is None else noise[chosen],
-                          compute_device=self.data.compute_device,
+                          # a GPU only starts to pay for more points
+                          compute_device="cpu" if len(chosen) <= PAIRS_MAX_POINTS // 2 else self.data.compute_device,
                           kernel_function=self.prior.kernel_function or "matern",
                           kernel_function_grad=users(self.prior._dk_dh),
                           noise_function=users(self.likelihood.noise_function),

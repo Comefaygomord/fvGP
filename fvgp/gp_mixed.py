@@ -228,7 +228,8 @@ class DefaultKernelMatrix(_Matrix):
         x, _, self.length_scales = _points(x, x, hyperparameters[1:])
         self.signal, self.size = float(hyperparameters[0]), len(hyperparameters)
         # distance^2 = |a|^2 + |b|^2 - 2 a^T b, in units in which the kernel is (1 + d) exp(-d)
-        self.points = (x - x.mean(0)) * (np.sqrt(3.0) / self.length_scales)
+        self.center, self.scale = x.mean(0), np.sqrt(3.0) / self.length_scales
+        self.points = (x - self.center) * self.scale
         self._order(_Arrays(engine, args), V, len(x), rank)
         self.z = self.arrays.put(self.points[self.order])
         self.squares = (self.z * self.z).sum(1)
@@ -241,22 +242,33 @@ class DefaultKernelMatrix(_Matrix):
             return self.signal * (1.0 + d) * np.exp(-d)
         return _pivots(column, np.full(len(z), self.signal), rank)
 
-    def _distances(self, a, b, c, d):
-        """The scaled distances of the points a:b to c:d."""
-        squared = self.squares[a:b, None] + self.squares[None, c:d]
-        _subtract_product(squared, 2.0 * self.z[a:b], self.z[c:d].T)
+    def _distances(self, z1, squares1, z2, squares2):
+        squared = squares1[:, None] + squares2[None]
+        _subtract_product(squared, 2.0 * z1, z2.T)
         squared[squared < 0.0] = 0.0
         return self.arrays.xp.sqrt(squared, out=squared)
 
+    def _distance_rows(self, a, b, c, d):
+        """The scaled distances of the points a:b to c:d."""
+        return self._distances(self.z[a:b], self.squares[a:b], self.z[c:d], self.squares[c:d])
+
     def rows(self, a, b, c, d):
         """K[a:b, c:d]."""
-        distance = self._distances(a, b, c, d)
+        return self._matern(self._distance_rows(a, b, c, d))
+
+    def _matern(self, distance):
+        """The kernel of scaled distances, which are overwritten."""
         K = -distance
         self.arrays.xp.exp(K, out=K)
         distance += 1.0
         K *= distance
         K *= self.signal
         return K
+
+    def cross(self, x_pred):
+        """k(x, x_pred) for the data x."""
+        z = self.arrays.put((np.asarray(x_pred, dtype=float) - self.center) * self.scale)
+        return self._matern(self._distances(self.z, self.squares, z, (z * z).sum(1)))
 
     def product(self, u):
         """(K + V) u, from the lower triangle of K."""
@@ -286,7 +298,7 @@ class DefaultKernelMatrix(_Matrix):
         weighted = arrays.join([B] + [B * self.z[:, [l]] for l in range(D)] + [B * z2[:, [l]] for l in range(D)], 1)
         for a in range(0, n, ROWS):
             b = min(a + ROWS, n)
-            distance = self._distances(a, b, 0, b)
+            distance = self._distance_rows(a, b, 0, b)
             E = -distance
             xp.exp(E, out=E)
             E[:, :a] *= 2.0   # the lower triangle only: what is left of the diagonal block counts twice
@@ -460,14 +472,27 @@ class MixedFactor:
             self._correct_logdet(u, self.matrix.product(u))
         return self._logdet
 
+    def posterior_mean(self, x_pred, KVinvY):
+        """k(x, x_pred)^T (K+V)^-1 (y - m), with the kernel computed on the GPU."""
+        KVinvY = self.arrays.put(KVinvY[self.matrix.order])
+        return np.concatenate([self.arrays.get(self.matrix.cross(x_pred[a:a + CHUNK]).T @ KVinvY)
+                               for a in range(0, len(x_pred), CHUNK)])
+
+    def explained_variance(self, x_pred):
+        """diag(k^T (K+V)^-1 k) for k = k(x, x_pred), computed on the GPU."""
+        return np.concatenate([self._squared_norms(*self._forward(self.matrix.cross(x_pred[a:a + CHUNK])))
+                               for a in range(0, len(x_pred), CHUNK)])
+
+    def _squared_norms(self, first, second):
+        return self.arrays.get((first * first).sum(0) + self.arrays.double(second * second).sum(0))
+
     def whitened(self, k):
         """W with W^T W = k^T (K+V)^-1 k, for k (n, p), as a float64 and a float32 part."""
         return self._forward(self.arrays.put(np.asarray(k, dtype=float)[self.matrix.order]))
 
     def quadratic_diagonal(self, k):
         """diag(k^T (K+V)^-1 k)."""
-        first, second = self.whitened(k)
-        return self.arrays.get((first * first).sum(0) + self.arrays.double(second * second).sum(0))
+        return self._squared_norms(*self.whitened(k))
 
     def quadratic(self, k):
         """k^T (K+V)^-1 k."""

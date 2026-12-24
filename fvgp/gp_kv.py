@@ -601,6 +601,19 @@ class GPkv:
         if self.mixed and self._mixed_factor is None: self._mixed_factor = MixedFactor(self.mixed_matrix())
         return self._mixed_factor
 
+    @property
+    def predicts_on_device(self):
+        """Whether the GPU holds the data and a factor, so that it computes k(x_data, x_pred) best itself."""
+        return self._mixed_factor is not None and self.default_kernel
+
+    def device_posterior_mean(self, x_pred):
+        """k(x_data, x_pred)^T (K+V)^-1 (y - m)."""
+        return self._mixed_factor.posterior_mean(x_pred, self.KVinvY)
+
+    def device_explained_variance(self, x_pred):
+        """diag(k^T (K+V)^-1 k) for k = k(x_data, x_pred)."""
+        return self._mixed_factor.explained_variance(x_pred)
+
     def release_mixed_factor(self):
         """Frees the state's factor on the GPU, until it is needed again."""
         self._mixed_factor = None
