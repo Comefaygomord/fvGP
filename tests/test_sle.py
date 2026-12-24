@@ -263,3 +263,76 @@ def test_default_bounds_keep_every_data_point_inside_a_support():
             assert bounds.shape == (k.n_hyperparameters(dim), 2) and np.all(bounds[:, 0] < bounds[:, 1])
             q = k.for_data(x)._embed(x, bounds[:, 0])[1]
             assert np.all(q > 0.0)
+
+
+# ---- supports adapted to the density -----------------------------------------------------
+def _clustered(dim, n=120, seed=0):
+    rng = np.random.default_rng(seed)
+    x = np.vstack([rng.uniform(size=(n // 3, dim)), 0.5 + 0.02 * rng.standard_normal((n - n // 3, dim))])
+    return x, np.sin(5 * x[:, 0]) + x[:, -1] ** 2, rng.uniform(size=(8, dim))
+
+
+@pytest.mark.parametrize("landmarks", ["farthest", "all", "cover"])
+@pytest.mark.parametrize("dim, ard", [(1, False), (2, True), (6, False)])
+@pytest.mark.parametrize("mode", [None, "sparseLU"])
+def test_adapted_supports_match_dense_and_follow_the_data(dim, ard, landmarks, mode):
+    x, y, x_pred = _clustered(dim)
+    z = sle.farthest_point_landmarks(x, 40) if landmarks == "farthest" else landmarks
+    kernel = SLEKernel(z, spacing=0.1 if landmarks == "cover" else None, ard=ard, neighbors=5)
+    h = np.r_[1.3, 0.8, 1.2, np.full(dim if ard else 1, 1.5)]
+    gp, reference = _pair(x, y, kernel, h, linalg_mode=mode)
+    _assert_same(gp, reference, x_pred, h)
+    # a new point inside the cluster changes the scales there
+    new = np.vstack([x[-1:] + 1e-3, x_pred[:2]])
+    gp.update_gp_data(new, np.zeros(3), noise_variances_new=np.full(3, NOISE))
+    x, y = np.vstack([x, new]), np.r_[y, np.zeros(3)]
+    _assert_same(gp, _pair(x, y, kernel, h)[1], x_pred, h)
+
+
+@pytest.mark.parametrize("ard", [False, True])
+def test_adapted_supports_by_definition(ard):
+    x, _, x_pred = _clustered(2)
+    kernel = SLEKernel("all", neighbors=4, ard=ard).for_data(x)
+    distances = sle._distances(x, x)
+    scales = np.sort(distances, axis=1)[:, 4]
+    assert np.allclose(kernel.scales, scales)
+    radius = np.array([1.2, 0.9]) if ard else np.array([1.2])
+    u = np.sum(((x_pred[:, None] - x[None]) / radius) ** 2, axis=2) / scales ** 2
+    with np.errstate(divide="ignore", over="ignore"):
+        phi = np.where(u < 1.0, np.exp(1.5 - 1.5 / np.where(u < 1.0, 1.0 - u, 1.0)), 0.0)
+    assert np.allclose(kernel._embed(x_pred, np.r_[1.0, 1.0, 1.5, radius])[0].toarray(), phi)
+    # through a distance function the kernel is the same
+    if not ard:
+        other = SLEKernel("all", neighbors=4, distance=sle._distances).for_data(x)
+        assert np.allclose(other.full(x_pred, x, np.r_[1.0, 1.0, 1.5, radius]),
+                           kernel.full(x_pred, x, np.r_[1.0, 1.0, 1.5, radius]))
+        assert np.allclose(other.hyperparameter_bounds(x, x[:, 0])[3], kernel.hyperparameter_bounds(x, x[:, 0])[3])
+
+
+def test_adapted_supports_need_data_and_survive_repeated_points():
+    with pytest.raises(ValueError, match="neighbors"): SLEKernel("all", neighbors=0)
+    fixed = SLEKernel(np.zeros((1, 2)), neighbors=2)
+    with pytest.raises(ValueError, match="scales"): fixed(np.zeros((1, 2)), np.zeros((1, 2)), np.ones(4))
+    x = np.vstack([np.zeros((6, 2)), np.random.default_rng(0).uniform(size=(10, 2))])
+    kernel = SLEKernel("all", neighbors=3).for_data(x)
+    assert np.all(kernel.scales > 0.0) and kernel.for_data(x) is kernel
+    assert np.all(np.isfinite(kernel.full(x, x, np.array([1.0, 1.0, 1.0, 1.5]))))
+
+
+@pytest.mark.parametrize("landmarks", ["farthest", "all"])
+def test_bounds_of_adapted_supports_keep_every_point_inside_one(landmarks):
+    x, y, _ = _clustered(2)
+    z = sle.farthest_point_landmarks(x, 30) if landmarks == "farthest" else landmarks
+    kernel = SLEKernel(z, neighbors=5).for_data(x)
+    low = kernel.hyperparameter_bounds(x, y)[3, 0]
+    phi = kernel._embed(x, np.array([1.0, 1.0, 1.0, low]))[0]
+    assert np.all(np.diff(phi.indptr) >= (2 if landmarks == "all" else 1))
+
+
+@pytest.mark.parametrize("distribution", ["blockwise", "rowwise"])
+def test_adapted_supports_under_gp2Scale(client, distribution):  # noqa: F811
+    x, y, x_pred = _clustered(2)
+    h = np.array([1.3, 0.8, 1.2, 1.5])
+    gp, reference = _pair(x, y, SLEKernel("all", neighbors=5), h, gp2Scale=True, dask_client=client,
+                          gp2Scale_batch_size=50, gp2Scale_distribution=distribution, linalg_mode="sparseLU")
+    _assert_same(gp, reference, x_pred, h)
