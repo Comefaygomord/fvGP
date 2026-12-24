@@ -149,6 +149,15 @@ def test_updating_the_data():
     assert len(learned.y_data) == 300
 
 
+def test_prior_mean():
+    x, y, _ = _data()
+    far = np.full((1, 3), 1e3)
+    assert np.isclose(VecchiaGP(x, y, HPS).posterior_mean(far)["m(x)"][0], y.mean())
+    gp = VecchiaGP(x, y + 5, HPS, prior_mean=5.0)
+    assert np.isclose(gp.posterior_mean(far)["m(x)"][0], 5.0)
+    assert np.isclose(gp.log_likelihood(), VecchiaGP(x, y, HPS, prior_mean=0.0).log_likelihood())
+
+
 def test_rejects_bad_input():
     x, y, _ = _data(50)
     with pytest.raises(ValueError, match="shape"): VecchiaGP(x[0], y)

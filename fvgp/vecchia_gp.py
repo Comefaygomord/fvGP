@@ -118,7 +118,7 @@ class VecchiaGP:
     Gaussian process regression for many points in any number of dimensions, on an ordinary computer.
 
     The kernel is the default kernel of :py:class:`fvgp.GP`, a Matern kernel with nu = 3/2 and one length scale per
-    dimension, and the prior mean is the average of ``y_data``. Instead of the full covariance matrix, every point is
+    dimension, and the prior mean is a constant. Instead of the full covariance matrix, every point is
     conditioned on its nearest neighbors among the points before it (Vecchia's approximation, see the module).
     With all points as neighbors the result is that of ``GP``, exactly.
 
@@ -137,6 +137,8 @@ class VecchiaGP:
         Neighbors per point in the likelihood. The default is 30. Time grows with its square to cube.
     prediction_neighbors : int, optional
         Data points each prediction is conditioned on. The default is 200.
+    prior_mean : float, optional
+        The constant prior mean. By default the average of ``y_data``, which follows new data.
     seed : int, optional
         Seed of the random order of the points.
 
@@ -146,10 +148,11 @@ class VecchiaGP:
     """
 
     def __init__(self, x_data, y_data, init_hyperparameters=None, noise_variances=None, neighbors=30,
-                 prediction_neighbors=200, seed=0):
+                 prediction_neighbors=200, prior_mean=None, seed=0):
         if neighbors < 1 or prediction_neighbors < 1: raise ValueError("At least one neighbor is needed.")
         self.neighbors, self.prediction_neighbors = int(neighbors), int(prediction_neighbors)
         self.noise_known = noise_variances is not None
+        self.prior_mean = prior_mean
         self._rng = np.random.default_rng(seed)
         self._set_data(*self._check(x_data, y_data, noise_variances))
         variance = max(float(np.var(self.y_data)), 1e-12)
@@ -174,6 +177,9 @@ class VecchiaGP:
         self.x_data, self.y_data, self.noise_variances = x, y, v
         self._order = self._rng.permutation(len(x))
         self._neighbors = None
+
+    def _mean(self):
+        return float(np.mean(self.y_data)) if self.prior_mean is None else self.prior_mean
 
     def _width(self):
         width = np.ptp(self.x_data, axis=0)
@@ -209,7 +215,7 @@ class VecchiaGP:
         n, m = near.shape
         D = self.x_data.shape[1]
         order = self._order[:n]
-        x, y = self.x_data[order] / hps[1:1 + D], self.y_data[order] - np.mean(self.y_data)
+        x, y = self.x_data[order] / hps[1:1 + D], self.y_data[order] - self._mean()
         noise = self.noise_variances[order] if self.noise_known else np.full(n, hps[-1])
 
         def work(part):
@@ -352,7 +358,7 @@ class VecchiaGP:
     def _predict(self, x):
         """Posterior mean and variance of f at every x, each from its own nearest data points."""
         D, n = x.shape[1], len(self.y_data)
-        scales, m, mean = self.hyperparameters[1:1 + D], min(self.prediction_neighbors, n), np.mean(self.y_data)
+        scales, m, mean = self.hyperparameters[1:1 + D], min(self.prediction_neighbors, n), self._mean()
         X, T, y = self.x_data / scales, x / scales, self.y_data - mean
         noise = self.noise_variances if self.noise_known else np.full(n, self.hyperparameters[-1])
         if n > _BRUTE and D < 6: near = cKDTree(X).query(T, k=np.arange(1, m + 1), workers=_threads())[1]
