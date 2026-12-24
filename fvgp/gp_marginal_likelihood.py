@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 from .gp_dense import PAIRS_MAX_POINTS, DenseFactor, LikelihoodDerivative, PairDistances, device_engine
 from .gp_lin_alg import *
+from .gp_mixed import TRAINING_TOLERANCE, MixedDerivative, MixedFactor, evaluate
 from loguru import logger
 
 
@@ -104,11 +105,21 @@ class GPMarginalLikelihood:
         return self.kv.Chol_factor
 
     @property
+    def mixed(self):
+        return self.kv.mixed
+
+    @property
     def default_kernel(self):
         return self.prior.default_kernel
 
     def hyperparameter_gradient(self, x, hyperparameters, G):
         return self.prior.hyperparameter_gradient(x, hyperparameters, G)
+
+    def mixed_matrix(self, hyperparameters=None, V=None, K=None):
+        return self.kv.mixed_matrix(hyperparameters, V, K)
+
+    def release_mixed_factor(self):
+        self.kv.release_mixed_factor()
 
     def _get_KVm(self):
         return self.K, self.V, self.m
@@ -203,6 +214,7 @@ class GPMarginalLikelihood:
         optimizer asking for the gradient where it just asked for the likelihood gets it without
         computing and factoring K again. Data and ``args`` must not change meanwhile."""
         self._keep_evaluation = True
+        self.release_mixed_factor()   # its place on the GPU is needed for the trial ones
         try:
             yield
         finally:
@@ -215,6 +227,12 @@ class GPMarginalLikelihood:
         self._last_evaluation = last = None   # frees its N x N factor before the next one is made
         V = self.calculate_V(self.x_data, hyperparameters)
         m = self.compute_mean(self.x_data, hyperparameters)
+        K, y_mean = None, self.y_data - self.mean_columns(m)
+        if self.compute_device == "gpu":
+            if not self.default_kernel: K = self.compute_prior_covariance_matrix(self.x_data, hyperparameters)
+            matrix = self.mixed_matrix(hyperparameters, V, K)
+            result = None if matrix is None else evaluate(matrix, y_mean, TRAINING_TOLERANCE)
+            if result is not None: return self._keep(hyperparameters, m, *result)
         engine = device_engine(self.compute_device, self.args) if self.compute_device == "gpu" else None
         if engine is not None and self.default_kernel and isinstance(V, np.ndarray) and np.ndim(V) == 1:
             factor = DenseFactor.of_default_kernel(self.x_data, hyperparameters, V, engine, self.args)
@@ -223,15 +241,18 @@ class GPMarginalLikelihood:
             if self._pairs is None: self._pairs = PairDistances(self.x_data)
             factor = DenseFactor(self._pairs.factor(hyperparameters, V), None, self.compute_device, self.args)
         else:
-            K = self.compute_prior_covariance_matrix(self.x_data, hyperparameters)
+            if K is None: K = self.compute_prior_covariance_matrix(self.x_data, hyperparameters)
             if self.default_kernel and isinstance(V, np.ndarray) and np.ndim(V) == 1:
                 KV = K   # made for this evaluation; a user's kernel may return a matrix it keeps
                 KV[np.diag_indices(len(KV))] += V
             else: KV = self.addKV(K, V)
             if sparse.issparse(KV): KV = KV.toarray()
             factor = DenseFactor.of_matrix(KV, self.compute_device, self.args, overwrite=self.default_kernel)
-        KVinvY = factor.solve(self.y_data - self.mean_columns(m)).reshape(self.y_data.shape)
-        evaluation = SimpleNamespace(hyperparameters=np.array(hyperparameters), m=m, factor=factor, KVinvY=KVinvY)
+        return self._keep(hyperparameters, m, factor, factor.solve(y_mean).reshape(self.y_data.shape), factor.logdet())
+
+    def _keep(self, hyperparameters, m, factor, KVinvY, logdet):
+        evaluation = SimpleNamespace(hyperparameters=np.array(hyperparameters), m=m, factor=factor, KVinvY=KVinvY,
+                                     logdet=logdet)
         if self._keep_evaluation: self._last_evaluation = evaluation
         return evaluation
 
@@ -251,14 +272,14 @@ class GPMarginalLikelihood:
         """
         logger.debug("log marginal likelihood is being evaluated")
         if hyperparameters is None:
-            K, V, m = self._get_KVm()
+            m = self.m
             KVinvY = self.KVinvY
             KVlogdet = self.logdet_KV
         elif self._dense_Cholesky:
             st = time.time()
             try:
                 evaluation = self._evaluate_dense(hyperparameters)
-                m, KVinvY, KVlogdet = evaluation.m, evaluation.KVinvY, evaluation.factor.logdet()
+                m, KVinvY, KVlogdet = evaluation.m, evaluation.KVinvY, evaluation.logdet
             except (np.linalg.LinAlgError, RuntimeError) as e:
                 raise Exception(
                     f"Linear algebra failed for hyperparameters {hyperparameters}: {e}") from e
@@ -358,7 +379,8 @@ class GPMarginalLikelihood:
         B = KVinvY if component is None else KVinvY[:, [component]]
         # dL/dh = 1/2 sum_ij G_ij d(K+V)_ij/dh with the same G for every h
         pairs = self._pairs if self._pairs is not None and self._pairs.evaluated_at(hyperparameters) else None
-        derivative = LikelihoodDerivative(inverse, B, engine, self.args, triangle=pairs is not None)
+        if isinstance(inverse, MixedFactor): derivative = MixedDerivative(inverse, B)
+        else: derivative = LikelihoodDerivative(inverse, B, engine, self.args, triangle=pairs is not None)
         directions = range(len(hyperparameters))
         try:
             if engine is not None and self.default_kernel:
@@ -394,16 +416,19 @@ class GPMarginalLikelihood:
         return dL_dH
 
     def _solution_and_inverse(self, hyperparameters):
-        """(K+V)^-1 (y - m), a (K+V)^-1 that may be overwritten, the GPU engine if that is on the
-        device, and the hyperparameters: the current state's for None."""
+        """(K+V)^-1 (y - m), a (K+V)^-1 that may be overwritten or the MixedFactor to take it from,
+        the GPU engine if that is on the device, and the hyperparameters: the current state's for None."""
         current = hyperparameters is None
         if current: hyperparameters = self.hyperparameters
         if self._dense_Cholesky:
+            if current and self.mixed:
+                return self.KVinvY, MixedFactor(self.mixed_matrix()), "mixed", hyperparameters
             if current:
                 factor, KVinvY = DenseFactor.of_factor(self.Chol_factor, self.compute_device, self.args), self.KVinvY
             else:
                 evaluation = self._evaluate_dense(hyperparameters)
                 factor, KVinvY = evaluation.factor, evaluation.KVinvY
+                if isinstance(factor, MixedFactor): return KVinvY, factor, "mixed", hyperparameters
             triangle = self._pairs is not None and self._pairs.evaluated_at(hyperparameters)
             return KVinvY, factor.inverse(triangle), factor.engine, hyperparameters
 

@@ -2,6 +2,7 @@ import numpy as np
 import inspect
 import warnings
 from .gp_lin_alg import copy_rows
+from .gp_mixed import mixed_engine
 from .kernels import *
 from .distributed_solver import StripCluster
 from .gp2Scale_covariance import (distributed_covariance, stack_augmented_covariance,
@@ -114,12 +115,29 @@ class GPprior:
         if self.gp2Scale and self.client is not None:
             self.x_data_scatter_future = self._scatter(self.x_data)
 
+        self._K = None
         self._fit_kernel_to_data()
         self.m, self.K = self._compute_prior(self.x_data, self.hyperparameters)
         self.U = self.compute_low_rank_factor(self.x_data, self.hyperparameters)
         logger.debug("Prior successfully initialized.")
 
     ##############################################################
+    @property
+    def K(self):
+        """The prior covariance of the data. Where the GPU computes it for itself, it is computed here when first asked for."""
+        if self._K is None: self._K = self.compute_prior_covariance_matrix(self.x_data, self.hyperparameters)
+        return self._K
+
+    @K.setter
+    def K(self, K):
+        self._K = K
+
+    @property
+    def _K_on_device(self):
+        """Whether the GPU computes the default kernel itself, so that K is not needed on the host."""
+        return self.default_kernel and not (self.gp2Scale or self.kronecker) and \
+            mixed_engine(self.compute_device, self.args, len(self.x_data)) is not None
+
     @property
     def args(self):
         return self.data.args
@@ -419,8 +437,9 @@ class GPprior:
 
     def _compute_prior(self, x_data, hyperparameters):
         m = self.compute_mean(x_data, hyperparameters)
-        K = self.compute_prior_covariance_matrix(x_data, hyperparameters)
         self._check_mean(m, len(x_data))
+        if self._K_on_device: return m, None
+        K = self.compute_prior_covariance_matrix(x_data, hyperparameters)
         if self.kronecker: return m, self._check_kronecker_prior(K, len(x_data))
         assert np.ndim(K) == 2, "prior covariance K must be 2-d"
         logger.debug("Prior mean and covariance matrix successfully computed.")
@@ -463,8 +482,9 @@ class GPprior:
         # concatenate the plain lists a non-Euclidean input space is made of.
         if self._default_mean: m = self.compute_mean(self.x_data, hyperparameters)
         else: m = self._update_mean(x_new, hyperparameters)
-        K = self._update_prior_covariance_matrix(x_old, x_new, hyperparameters)
         self._check_mean(m, len(self.x_data))
+        if self._K is None and self._K_on_device: return m, None
+        K = self._update_prior_covariance_matrix(x_old, x_new, hyperparameters)
         assert np.ndim(K) == 2, "updated covariance K must be 2-d"
         return m, K
 
@@ -710,7 +730,7 @@ class GPprior:
             mean_function=self.mean_function,
             _dm_dh=self._dm_dh,
             m=self.m,
-            K=self.K,
+            _K=self._K,
             U=self.U,
             x_data_scatter_future=None,
             strip_cluster=None,
@@ -720,6 +740,8 @@ class GPprior:
         return state
 
     def __setstate__(self, state):
+        state = dict(state)
+        if "K" in state: state["_K"] = state.pop("K")   # pickles of 4.11.1 and before
         self.__dict__.update(state)
         if "strip_cluster" not in self.__dict__: self.strip_cluster = None
         if "user_kernel_grad" not in self.__dict__: self.user_kernel_grad = False

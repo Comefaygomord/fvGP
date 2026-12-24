@@ -8,6 +8,7 @@ from scipy.sparse import issparse
 
 from .distributed_solver import DISTRIBUTED_MODE, DistributedMatrix
 from .gp_lin_alg import *
+from .gp_mixed import DefaultKernelMatrix, HostMatrix, MixedFactor, evaluate, mixed_engine
 
 
 ##################################################################
@@ -124,7 +125,11 @@ class GPkv:
         self.linalg_mode = linalg_mode  ###there should only be one mode
         self.KVinv = None
         self.KV = None
-        self.Chol_factor = None
+        self._Chol_factor = None
+        # "Chol" mode on a GPU: whether the state was computed in mixed precision (gp_mixed), and that
+        # factor, which is made again when it is needed after release_mixed_factor() or unpickling
+        self.mixed = False
+        self._mixed_factor = None
         self.LU_factor = None
         self.LU_ordering = None   # the elimination order of the last sparse factorization, for the next
         self.logdet_KV = None
@@ -155,11 +160,10 @@ class GPkv:
                               "sparseLU", "sparseMINRESpre", "sparseCGpre", "low_rank_<r>",
                               "sparseMINRESpre_<type>", "sparseCGpre_<type>",
                               "sparseSolve", DISTRIBUTED_MODE, "a set of callables"]
-        K, V, m = self._get_KVm()
 
         # set by GP(multi_task_mode='kronecker'), never by linalg_mode: K is then a list of factors
         if self.kronecker: self.mode = "kronecker"
-        elif self.gp2Scale: self.mode = self._set_gp2Scale_mode(K)
+        elif self.gp2Scale: self.mode = self._set_gp2Scale_mode(self.K)
         elif linalg_mode is not None: self.mode = linalg_mode
         else: self.mode = "Chol"
         if self.U is not None and self.mode in ("low_rank", "kronecker"):
@@ -210,6 +214,14 @@ class GPkv:
     @property
     def kronecker(self):
         return self.data.kronecker
+
+    @property
+    def default_kernel(self):
+        return self.prior.default_kernel
+
+    @property
+    def hyperparameters(self):
+        return self.prior.hyperparameters
 
     def mean_columns(self, m):
         return self.prior.mean_columns(m)
@@ -527,6 +539,7 @@ class GPkv:
         rank_n_update=False  full recompute via set_KV with no warm-start.  Used after
                              hyperparameter changes or data overwrite.
         """
+        if self._refresh_mixed(): return
         K, V, m = self._get_KVm()
         if self.mode == "kronecker":
             # K is the list of factors and V one noise variance per input; K is never expanded
@@ -535,7 +548,7 @@ class GPkv:
             # factors K itself and keeps V as a vector, so K + V is never formed; an append
             # refactors, at O(N r^2) as cheap as any update would be
             self.low_rank_factor = self.low_rank_factorization(K, V)
-        elif rank_n_update and self.mode == "Chol" and isinstance(K, np.ndarray) and np.ndim(V) == 1 and \
+        elif rank_n_update and self._Chol_factor is not None and self.mode == "Chol" and isinstance(K, np.ndarray) and np.ndim(V) == 1 and \
                 len(K) > len(self.Chol_factor):
             # only the new rows of K + V are needed, so it is not formed
             n = len(self.Chol_factor)
@@ -544,7 +557,7 @@ class GPkv:
         else:
             KV = self.addKV(K, V)
             logger.debug("K+V computed")
-            if rank_n_update: self.update_KV(KV)
+            if rank_n_update and not (self.mode == "Chol" and self._Chol_factor is None): self.update_KV(KV)
             else: self.set_KV(KV)
         logger.debug("KV factorization set")
         logger.debug("Solve in progress")
@@ -559,6 +572,50 @@ class GPkv:
             x0 = self.KVinvY if rank_n_update else None
             self.KVinvY = self._solve_state(y_mean, x0=x0).reshape(y_mean.shape)
         self.logdet_KV = self.logdet()
+
+    def _refresh_mixed(self):
+        """:py:meth:`_refresh` in mixed precision, where that applies and is accurate enough: whether it was done."""
+        self._mixed_factor, self.mixed = None, False
+        matrix = self.mixed_matrix() if self.mode == "Chol" and self.U is None and not self.gp2Scale else None
+        if matrix is None: return False
+        y_mean = self.y_data - self.mean_columns(self.m)
+        result = evaluate(matrix, y_mean)
+        if result is None: return False
+        self._mixed_factor, self.KVinvY, self.logdet_KV = result
+        self._Chol_factor, self.mixed = None, True
+        return True
+
+    def mixed_matrix(self, hyperparameters=None, V=None, K=None):
+        """K + V as :py:mod:`fvgp.gp_mixed` takes it, of the current state or at trial hyperparameters;
+        ``K`` is only needed if the GPU cannot compute the kernel. None where mixed precision does not apply."""
+        if hyperparameters is None: hyperparameters, V = self.hyperparameters, self.V
+        engine = mixed_engine(self.compute_device, self.args, len(self.x_data))
+        if engine is None or not isinstance(V, np.ndarray) or np.ndim(V) != 1: return None
+        if self.default_kernel: return DefaultKernelMatrix(self.x_data, hyperparameters, V, engine, self.args)
+        if K is None: K = self.K
+        return HostMatrix(K, V, engine, self.args) if isinstance(K, np.ndarray) else None
+
+    @property
+    def mixed_factor(self):
+        """The factor of the current state in mixed precision, None if that is in another form."""
+        if self.mixed and self._mixed_factor is None: self._mixed_factor = MixedFactor(self.mixed_matrix())
+        return self._mixed_factor
+
+    def release_mixed_factor(self):
+        """Frees the state's factor on the GPU, until it is needed again."""
+        self._mixed_factor = None
+
+    @property
+    def Chol_factor(self):
+        """The Cholesky factor of K + V in float64; after a mixed-precision update it is computed when asked for."""
+        if self._Chol_factor is None and self.mixed:
+            self._Chol_factor = calculate_Chol_factor(self.addKV(self.K, self.V), compute_device=self.compute_device,
+                                                      args=self.args)
+        return self._Chol_factor
+
+    @Chol_factor.setter
+    def Chol_factor(self, factor):
+        self._Chol_factor = factor
 
     def _solve_state(self, b, x0=None):
         """The solve of a state update. "distributedCG" gets the log-determinant from it as well."""
@@ -750,6 +807,7 @@ class GPkv:
 
     def cross_solve_diagonal(self, k):
         """diag(k^T (K+V)^-1 k); in "Chol" mode with half the work of a full solve."""
+        if self.mixed: return self.mixed_factor.quadratic_diagonal(k)
         if self.mode == "Chol" and self.split_factor is None:
             return calculate_Chol_quadratic_diagonal(self.Chol_factor, k, compute_device=self.compute_device,
                                                      args=self.args)
@@ -757,6 +815,7 @@ class GPkv:
 
     def cross_solve_product(self, k):
         """k^T (K+V)^-1 k for a dense k: as W^T W with W = L^-1 k in "Chol" mode, half the work of a full solve."""
+        if self.mixed: return self.mixed_factor.quadratic(k)
         if self.mode == "Chol" and self.split_factor is None and self.compute_device == "cpu" and \
                 "Chol_solve_compute_device" not in self.args:
             W = solve_triangular(self.Chol_factor, np.asarray_chkfinite(k), lower=True, check_finite=False)
@@ -906,6 +965,7 @@ class GPkv:
             return self.kronecker_factor.solve(b)
         if self.mode == "low_rank":
             return self.low_rank_factor.solve(b)
+        if self.mixed: return self.mixed_factor.solve(b.reshape(len(b), -1))
         if self.mode == "Chol":
             return calculate_Chol_solve(self.Chol_factor, b, compute_device=self.compute_device, args=self.args)
         elif self.mode == "CholInv":
@@ -971,7 +1031,9 @@ class GPkv:
             likelihood=self.likelihood,
             KVinv=self.KVinv,
             KV=self.KV,
-            Chol_factor=self.Chol_factor,
+            _Chol_factor=self._Chol_factor,
+            mixed=self.mixed,
+            _mixed_factor=None,   # lives on the GPU
             LU_factor=self.LU_factor,
             LU_ordering=self.LU_ordering,
             KVinvY=self.KVinvY,
@@ -1003,6 +1065,8 @@ class GPkv:
         return state
 
     def __setstate__(self, state):
+        state = dict(state)
+        if "Chol_factor" in state: state["_Chol_factor"] = state.pop("Chol_factor")   # pickles of 4.11.1 and before
         self.__dict__.update(state)
         # Defensive defaults for unpickling older saved states.
         for attr, default in (
@@ -1021,6 +1085,8 @@ class GPkv:
             ("Warm_start_fingerprint", None),
             ("Settled_steps", 0),
             ("LU_ordering", None),
+            ("mixed", False),
+            ("_mixed_factor", None),
         ):
             if attr not in self.__dict__:
                 setattr(self, attr, default)
