@@ -13,6 +13,10 @@ Changes
   smoothness 1, whose precision matrix on a grid is sparse. The data are read once; every likelihood with its
   exact gradient then costs the same for any number of points. One million points train in 21 s on 4 cores,
   with 1.4 GB of memory (dev/million_points_2d.md). New dependency: ``threadpoolctl``.
+* ``fvgp.choose_gp(x, y)`` picks the class that suits the data: ``GridGP`` above 5000 points in 2-D with one
+  output, otherwise ``GP``. ``GP`` itself still never becomes a ``GridGP``; when it switches to the SLE kernel in
+  2-D, its warning now names ``GridGP``, which was faster and more accurate in every such comparison
+  (docs, "Which model?"). ``GridGP`` and ``choose_gp`` can be imported from ``fvgp``.
 * **Split kernels, K = S + U U^T, with S sparse and U of low rank** -- kernels that are dense
   but become sparse once a low-rank far field is taken out. A kernel object that returns S when
   called and has the methods ``low_rank_factor(x, hps)`` (U) and ``full(x1, x2, hps)`` (the
