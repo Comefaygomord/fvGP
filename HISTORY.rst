@@ -45,7 +45,7 @@ Changes
   nearest neighbors (Vecchia's approximation), with the Matern kernel of ``GP`` (or nu = 5/2), exact gradients
   and the noise learned or given. 20 000 points in 3 to 10 dimensions train in 5 to 7 s on 4 cores, without
   compiled code. ``posterior_mean(x, exact=True)`` uses all the data, by preconditioned conjugate gradients.
-  Only on demand: neither ``GP`` nor ``choose_gp`` switch to it. Measurements and limits in dev/vecchia.md.
+  ``GP`` never switches to it; ``choose_gp`` does. Measurements and limits in dev/vecchia.md.
 * **Solves and log-determinants on the cluster: ``linalg_mode="distributedCG"``** for gp2Scale. So
   far the workers evaluated the kernel, but K was collected and solved with on the client. In this
   mode K stays on the workers in strips of rows, and preconditioned conjugate gradients and the
@@ -60,10 +60,13 @@ Changes
   smoothness 1, whose precision matrix on a grid is sparse. The data are read once; every likelihood with its
   exact gradient then costs the same for any number of points. One million points train in 21 s on 4 cores,
   with 1.4 GB of memory (dev/million_points_2d.md). New dependency: ``threadpoolctl``.
-* ``fvgp.choose_gp(x, y)`` picks the class that suits the data: ``GridGP`` above 5000 points in 2-D with one
-  output, otherwise ``GP``. ``GP`` itself still never becomes a ``GridGP``; when it switches to the SLE kernel in
-  2-D, its warning now names ``GridGP``, which was faster and more accurate in every such comparison
-  (docs, "Which model?"). ``GridGP`` and ``choose_gp`` can be imported from ``fvgp``.
+* **The model is chosen automatically: ``fvgp.choose_gp(x, y)``**, or by hand with ``model="gp"``, ``"vecchia"``,
+  ``"vecchia52"``, ``"grid"`` or ``"sle"``. Rules on the number of points, dimensions and outputs and the free memory
+  come first: the dense ``GP`` up to 5000 points, ``VecchiaGP`` above, ``GridGP`` from 300 000 points in 2-D. If several
+  candidates are left (``VecchiaGP`` with nu = 3/2 or 5/2), they are compared by the predictive density of held-out
+  data. ``fvgp.choose_model`` returns the choice with its reason and scores, ``fvgp.register_model`` adds a model.
+  ``GP`` itself never becomes another class; its warning about the SLE kernel now names ``choose_gp``. Measurements
+  in dev/model_choice.md.
 * **Split kernels, K = S + U U^T, with S sparse and U of low rank** -- kernels that are dense
   but become sparse once a low-rank far field is taken out. A kernel object that returns S when
   called and has the methods ``low_rank_factor(x, hps)`` (U) and ``full(x1, x2, hps)`` (the

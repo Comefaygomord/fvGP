@@ -4,7 +4,7 @@ import pytest
 
 import fvgp.grid_gp as grid_gp
 from fvgp import GP
-from fvgp.grid_gp import GridGP, choose_gp, grid_sizes, matern1, _OFFSETS
+from fvgp.grid_gp import GridGP, grid_sizes, matern1, _OFFSETS
 
 HPS = np.array([1.3, 0.25, 0.6, 0.01])
 
@@ -183,22 +183,6 @@ def test_rejects_bad_input():
     gp = GridGP(x, y[:, None], HPS, nodes=30)
     with pytest.raises(ValueError, match="far from the data"): gp.posterior_mean([[1e3, 0.0]])
     with pytest.raises(ValueError, match="shape"): gp.posterior_mean([0.5, 0.5])
-
-
-def test_choose_gp(monkeypatch):
-    monkeypatch.setattr(grid_gp, "GRID_MIN_POINTS", 100)
-    x, y, _ = _data(150)
-    v = np.full(150, 0.01)
-    assert isinstance(choose_gp(x, y), GridGP)
-    assert isinstance(choose_gp(x, y[:, None]), GridGP)
-    assert choose_gp(x, y, noise_variances=v).noise_known
-    with pytest.warns(UserWarning):                     # GP says that it starts from default hyperparameters
-        for gp in (choose_gp(x[:100], y[:100], v[:100]), choose_gp(x, y, v, kernel_function="matern"),
-                   choose_gp(x[:, :1], y, v), choose_gp(x, np.stack([y, y], axis=1), v)):
-            assert isinstance(gp, GP)
-    points = [tuple(p) for p in x]
-    assert isinstance(choose_gp(points, y, v, init_hyperparameters=np.ones(1),
-                                kernel_function=lambda a, b, h: h[0] * np.eye(len(a), len(b))), GP)
 
 
 def test_gp_names_grid_gp_when_it_switches_to_sle_in_2d():

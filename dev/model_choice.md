@@ -1,0 +1,88 @@
+# Which model? How the automatic choice was set
+
+`fvgp/model_choice.py`: rules first, then a comparison on held-out data. 4 CPU cores, 15 GB, December 2026.
+The problems are those of `benchmarks/`, noise 10 %; error = RMSE against the true function / its standard deviation.
+
+## Up to 5000 points: the dense GP
+
+One draw each. VecchiaGP trains several times faster, but in 5 and more dimensions its error is larger.
+
+| Problem | n | GP | VecchiaGP, nu = 3/2 | nu = 5/2 |
+|---|---|---|---|---|
+| mix5 | 2500 | 7.8 s, 0.0571 | 6.0 s, 0.0643 | 5.5 s, 0.0607 |
+| mix5 | 5000 | 17.7 s, 0.0458 | 4.4 s, 0.0524 | 4.4 s, 0.0503 |
+| borehole | 2500 | 9.2 s, 0.0202 | 5.1 s, 0.0265 | 6.9 s, 0.0244 |
+| borehole | 5000 | 26.5 s, 0.0157 | 6.6 s, 0.0247 | 8.4 s, 0.0217 |
+| friedman | 2500 | 13.9 s, 0.0283 | 7.8 s, 0.0387 | 5.9 s, 0.0316 |
+| friedman | 5000 | 21.5 s, 0.0244 | 8.9 s, 0.0357 | 8.6 s, 0.0298 |
+| chirp | 5000 | 13.1 s, 0.0149 | 3.0 s, 0.0153 | 2.9 s, 0.0125 |
+| franke | 5000 | 10.3 s, 0.0166 | 2.9 s, 0.0186 | 3.1 s, 0.0162 |
+
+The memory rule counts 6 matrices of n x n: what training takes at its peak (dev/sle_crossover.md).
+
+## Two dimensions: GridGP from 300 000 points
+
+| Problem | n | VecchiaGP, nu = 3/2 | nu = 5/2 | GridGP |
+|---|---|---|---|---|
+| phases | 100000 | 13.8 s, 0.0897 | 15.2 s, 0.0910 | 26.3 s, 0.0898 |
+| terrain | 8000 | 3.3 s, 0.1238 | 3.2 s, 0.1274 | 47.1 s, 0.1239 |
+| terrain | 100000 | 30.3 s, 0.0197 | 21.5 s, 0.0194 | 126.1 s, 0.0204 |
+| wavy | 20000 | 5.4 s, 0.0326 | 5.8 s, 0.0288 | 18.3 s, 0.0362 |
+| wavy | 100000 | 16.4 s, 0.0187 | 14.6 s, 0.0159 | 19.5 s, 0.0206 |
+| wavy | 300000 |  | 35.3 s, 0.0138 | 40.3 s, 0.0141 |
+
+GridGP takes nearly the same time for any number of points, so it wins beyond. The crossing itself rests on one problem.
+`terrain` has almost no noise, which makes GridGP slow; other programs ran during its row with 100 000 points.
+GridGP is never tried on a part of the data (`alone=True`): 1000 points cost it as much as a million.
+
+## The comparison: nu = 3/2 or 5/2
+
+8000 points, two draws. The comparison sees 1250 points, the errors are those of the models trained on all.
+
+| Problem | draw | error, nu = 3/2 | error, nu = 5/2 | chosen | error above the better one | time of the comparison |
+|---|---|---|---|---|---|---|
+| chirp | 0 | 0.0139 | 0.0117 | vecchia52 | 0 % | 4.5 s |
+| franke | 0 | 0.0166 | 0.0154 | vecchia52 | 0 % | 4.3 s |
+| wavy | 0 | 0.0493 | 0.0446 | vecchia52 | 0 % | 5.5 s |
+| phases | 0 | 0.1179 | 0.1218 | vecchia | 0 % | 4.9 s |
+| terrain | 0 | 0.1238 | 0.1274 | vecchia | 0 % | 4.6 s |
+| ishigami | 0 | 0.0401 | 0.0323 | vecchia52 | 0 % | 7.2 s |
+| hartmann6 | 0 | 0.1065 | 0.1036 | vecchia52 | 0 % | 10.3 s |
+| borehole | 0 | 0.0211 | 0.0192 | vecchia52 | 0 % | 8.9 s |
+| friedman | 0 | 0.0317 | 0.0272 | vecchia52 | 0 % | 13.0 s |
+| field5 | 0 | 0.1104 | 0.1104 | vecchia | 0 % | 6.4 s |
+| mix5 | 0 | 0.0474 | 0.0448 | vecchia52 | 0 % | 7.9 s |
+| chirp | 1 | 0.0139 | 0.0114 | vecchia52 | 0 % | 4.2 s |
+| franke | 1 | 0.0170 | 0.0157 | vecchia52 | 0 % | 3.9 s |
+| wavy | 1 | 0.0475 | 0.0435 | vecchia52 | 0 % | 4.9 s |
+| phases | 1 | 0.1342 | 0.1369 | vecchia | 0 % | 4.1 s |
+| terrain | 1 | 0.1266 | 0.1298 | vecchia | 0 % | 5.6 s |
+| ishigami | 1 | 0.0419 | 0.0339 | vecchia52 | 0 % | 5.2 s |
+| hartmann6 | 1 | 0.1064 | 0.1053 | vecchia52 | 0 % | 9.8 s |
+| borehole | 1 | 0.0233 | 0.0207 | vecchia52 | 0 % | 8.6 s |
+| friedman | 1 | 0.0342 | 0.0292 | vecchia52 | 0 % | 12.2 s |
+| field5 | 1 | 0.1018 | 0.1017 | vecchia52 | 0 % | 7.2 s |
+| mix5 | 1 | 0.0517 | 0.0481 | vecchia52 | 0 % | 10.6 s |
+
+- **In a tie nu = 5/2 is taken.** With 3/2 first, the same comparison lost 8 to 12 % on `franke` (twice) and `borehole`
+  (once), where the difference is within its statistical error. The other way round there is little to lose: where 3/2
+  is better, it is so by 2 to 3 %. This order was set after seeing the table, so the table is not an independent test of it.
+
+Five problems that were not looked at before, 6000 points, one draw (seed 7), with this order:
+
+| Problem | error, nu = 3/2 | error, nu = 5/2 | chosen | error above the better one |
+|---|---|---|---|---|
+| forrester (1-D) | 0.0085 | 0.0080 | vecchia52 | 0 % |
+| mix3 | 0.0257 | 0.0246 | vecchia52 | 0 % |
+| field3 | 0.0377 | 0.0394 | vecchia52 | 5 % |
+| mix10 | 0.1763 | 0.1745 | vecchia52 | 0 % |
+| field8 | 0.2106 | 0.2097 | vecchia52 | 0 % |
+
+So the comparison finds the large differences and may miss one of a few percent.
+
+## Limits
+
+- Up to 5000 points there is one candidate, the dense GP with nu = 3/2, until a smoother or a rougher one is registered.
+- The comparison sees at most 1000 training points. A model that only becomes better with more data is missed.
+- The left-out points are drawn at random from the data: they say how well the model predicts where the data are.
+- No GPU: the limit of 5000 points holds for a CPU.
