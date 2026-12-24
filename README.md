@@ -18,6 +18,11 @@ Specialties: Extreme-Scale GPs, GPs Tailored for HPC training, Advanced Kernel D
 Coming soon: All those capabilities for stochastic manifold learning
 
 fvGP holds the world record for exact large-scale Gaussian Processes!
+
+## Which model?
+
+`fvgp.choose_gp(x, y)` picks one that suits the data: `GridGP` for more than 5 000 points in two dimensions (a million train in under a minute on a PC), otherwise `GP`, dense or sparse. [When to use what](docs/source/api/choosing.md).
+
 ## Credits
 
 This code was developed with help from Ron Pandolfi (LBNL), Mark Risser (LBNL), Hengrui Luo (Rice U.), and Vardaan Tekriwal (UCB).

@@ -40,6 +40,7 @@ _OFFSETS = ((0, 0), (1, 0), (0, 1), (1, 1), (1, -1), (2, 0), (0, 2))
 _LEAF = 10                      # pieces of at most _LEAF x _LEAF nodes are not cut further
 _TILE = 192                     # large dense matrices are worked on in tiles of this size
 _GROWTH = 1.4                   # growth of the spacing in the padding around the data
+GRID_MIN_POINTS = 5000          # above this many points in 2-D, choose_gp takes GridGP (dev/million_points_2d.md)
 _PAD_LENGTHSCALES = 3.0         # width of the padding, in units of the largest length scale
 
 
@@ -791,6 +792,35 @@ class GridGP:
             v = v + noise
             if S is not None: S = S + noise * np.eye(len(x))
         return {"x": x, "v(x)": v, "S": S}
+
+
+def choose_gp(x_data, y_data, noise_variances=None, **kwargs):
+    """
+    Build the class of Gaussian process that suits the data: a :py:class:`GridGP` or a :py:class:`fvgp.GP`.
+
+    It is a ``GridGP`` for more than ``GRID_MIN_POINTS`` points in two dimensions with one output, if nothing else
+    is asked for. Otherwise it is ``GP(x_data, y_data, noise_variances=noise_variances, **kwargs)``, which chooses
+    between its dense and its sparse kernel (``kernel_function="auto"``). So any keyword argument of ``GP``
+    means a ``GP``.
+
+    Both classes have ``train``, ``posterior_mean``, ``posterior_covariance``, ``log_likelihood`` and
+    ``update_gp_data``. The rest of ``GP``, and gpCAM, need a ``GP``; the kernels differ too (Matern with nu = 1
+    against 3/2), so the hyperparameters of one do not carry over to the other.
+
+    Parameters
+    ----------
+    x_data, y_data, noise_variances
+        As for ``GP``.
+    kwargs
+        Further arguments of ``GP``.
+    """
+    plane = isinstance(x_data, np.ndarray) and x_data.ndim == 2 and x_data.shape[1] == 2
+    single = np.ndim(y_data) == 1 or np.shape(y_data)[1:] == (1,)
+    if plane and single and len(x_data) > GRID_MIN_POINTS and not kwargs:
+        logger.debug("{} points in 2-D: GridGP", len(x_data))
+        return GridGP(x_data, y_data, noise_variances=noise_variances)
+    from .gp import GP
+    return GP(x_data, y_data, noise_variances=noise_variances, **kwargs)
 
 
 def matern1(x1, x2, hyperparameters):

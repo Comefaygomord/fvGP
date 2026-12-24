@@ -4,6 +4,8 @@
 
 **Result.** The switch is about cost: above **15 000 points in up to 3 dimensions** `GP` uses SLE. At that size both models take about as long to train, and the dense one already needs 11 GB of memory; at 20 000 points it was killed on a machine with 15 GB, where SLE needed 4. No number of points was found from which SLE is more accurate than a Matérn GP on the same data.
 
+**In two dimensions `GridGP` replaces SLE** (added later the same day): at 20 000 points it trained in 15 s instead of 286 s with about half the error. See [Which model?](../docs/source/api/choosing.md) and [million_points_2d.md](million_points_2d.md).
+
 **When SLE is worth it.** On a rough function, whose detail is as fine as the spacing of the points, SLE on all the data beats a dense GP on the part it can afford. On smooth functions it does not: there a Matérn GP on 1000 to 2000 random points is as accurate as SLE on 32 000, or better.
 
 ## Time of training
