@@ -14,7 +14,7 @@ from .gp_training import GPtraining
 from .gp_posterior import GPposterior
 from .gp_kv import GPkv, sequential_linalg_state
 from .kernels import CoregionalizationKernel, COREGIONALIZATION_MAX_OUTPUTS
-from . import sle
+from . import sle, smooth_kernels
 import importlib
 warnings.simplefilter("once", UserWarning)
 
@@ -125,7 +125,8 @@ class GP:
         the cpu or the gpu which will significantly change the compute time depending on the compute
         architecture.
     kernel_function : Callable or str, optional
-        ``"auto"`` (the default, same as None), ``"matern"``, ``"sle"``, or a callable.
+        ``"auto"`` (the default, same as None), ``"matern"``, ``"matern52"``, ``"rbf"``, ``"additive"``,
+        ``"sle"``, or a callable.
         ``"auto"`` is the kernel described below, except for more than 15000 points in up to 3
         dimensions, where training the dense GP is slow and needs more than 10 GB of memory: then it
         is ``"sle"``, with a warning.
@@ -138,6 +139,11 @@ class GP:
         ``linalg_mode="sparseLU"``, whatever the number of points: faster on large data, but less
         accurate than the Matern kernel on smooth functions. Its hyperparameters are
         ``[signal variance, length scale, beta, radius factor]``.
+        ``"additive"``, ``"matern52"`` and ``"rbf"`` are for smooth functions (:py:mod:`fvgp.smooth_kernels`).
+        ``"additive"`` adds one Gaussian kernel per input to a Matern kernel of all inputs, and was the most
+        accurate of all kernels here in most tests with smooth functions or many inputs. It has 2 D + 2
+        hyperparameters, ``[variance, D length scales, variance of the sum, D length scales]``. The other two have
+        the hyperparameters of the default kernel, with two derivatives or all of them.
         A callable is a symmetric positive definite covariance function (a kernel)
         that calculates the covariance between
         data points. It is a function of the form k(x1,x2,hyperparameters, [args]).
@@ -707,7 +713,8 @@ class GP:
         assert init_hyperparameters is None or isinstance(init_hyperparameters,
                                                           np.ndarray), "wrong init_hyperparameters"
         assert isinstance(compute_device, str), "wrong format in compute_device"
-        assert callable(kernel_function) or kernel_function in (None, "auto", "matern", "sle"), \
+        assert callable(kernel_function) or kernel_function in (
+            None, "auto", "matern", "sle", *smooth_kernels.NAMED), \
             "wrong format in kernel_function"
         assert callable(kernel_function_grad) or kernel_function_grad is None, "wrong format in kernel_function_grad"
         assert callable(noise_function) or noise_function is None, "wrong format in noise_function"
@@ -878,7 +885,7 @@ class GP:
     @staticmethod
     def _choose_kernel(kernel, x, y, hyperparameters, linalg_mode, args, *, gp2Scale, compute_device,
                        multi_task_mode, other_callables):
-        """Turn the names "auto", "matern" and "sle" into (kernel callable or None, hyperparameters, linalg_mode)."""
+        """Turn the name of a kernel into (kernel callable or None, hyperparameters, linalg_mode)."""
         if callable(kernel): return kernel, hyperparameters, linalg_mode
         product = multi_task_mode != "independent" and np.ndim(y) == 2 and np.shape(y)[1] > 1
         euclidean = isinstance(x, np.ndarray)
@@ -887,6 +894,16 @@ class GP:
         if kernel == "sle" and (product or not euclidean):
             raise ValueError("kernel_function='sle' needs an array of inputs and a single-task or 'independent' "
                              "multi-task GP. For other inputs pass fvgp.sle.SLEKernel(distance=...).")
+        if kernel in smooth_kernels.NAMED:
+            if gp2Scale: raise ValueError(f"kernel_function={kernel!r} is dense and cannot be used with gp2Scale=True.")
+            if product or not euclidean:
+                raise ValueError(f"kernel_function={kernel!r} needs an array of inputs and a single-task or "
+                                 "'independent' multi-task GP.")
+            kernel = smooth_kernels.NAMED[kernel]()
+            if hyperparameters is None:
+                x = np.asarray(x, dtype=float)
+                hyperparameters = kernel.default_hyperparameters(x[:, None] if x.ndim == 1 else x, y)
+            return kernel, hyperparameters, linalg_mode
         if kernel in (None, "auto"):
             free = hyperparameters is None and linalg_mode is None and not other_callables and not gp2Scale and \
                 compute_device == "cpu" and not product and euclidean
@@ -1141,14 +1158,14 @@ class GP:
     def _default_kernel_size(self, kernel):
         """The number of hyperparameters of a kernel whose layout fvGP knows, else None."""
         if kernel is None: return self.index_set_dim + 1
-        if isinstance(kernel, (CoregionalizationKernel, sle.SLEKernel)):
+        if isinstance(kernel, (CoregionalizationKernel, sle.SLEKernel, smooth_kernels.StationaryKernel)):
             return kernel.n_hyperparameters(self.input_set_dim)
         return None
 
     def _default_kernel_bounds(self, hyperparameters):
-        # the coregionalization kernel knows its own layout
+        # these kernels know their own layout
         kernel = self._kernel
-        if isinstance(kernel, CoregionalizationKernel) and \
+        if isinstance(kernel, (CoregionalizationKernel, smooth_kernels.StationaryKernel)) and \
                 len(hyperparameters) == kernel.n_hyperparameters(self.input_set_dim):
             return kernel.default_bounds(self.x_data, self.y_data)
         if isinstance(kernel, sle.SLEKernel) and \

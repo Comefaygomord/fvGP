@@ -11,6 +11,7 @@ fvGP.md
 ggmp.md
 GridGP.md
 VecchiaGP.md
+InducingGP.md
 kernels.md
 gpMCMC.md
 logging.md
@@ -26,7 +27,7 @@ fvGP can use [HGDL](https://hgdl.readthedocs.io) optimization on supercomputers 
 
 [GridGP](GridGP.md) is a separate class for very many points in two dimensions, a million and more,
 on an ordinary computer. [VecchiaGP](VecchiaGP.md) is one for tens of thousands of points in any
-number of dimensions. [Which model?](choosing.md) says when to use what.
+number of dimensions, [InducingGP](InducingGP.md) one for as many points of a smooth function. [Which model?](choosing.md) says when to use what.
 
 The [fvGP](fvGP.md) class, the multi-task GP of earlier versions, is deprecated since 4.11
 and will be removed in 5.0.0.

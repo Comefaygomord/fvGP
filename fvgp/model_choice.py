@@ -29,6 +29,7 @@ from loguru import logger
 
 from .gp import GP
 from .grid_gp import GridGP
+from .inducing_gp import InducingGP
 from .vecchia_gp import VecchiaGP
 
 DENSE_MAX_POINTS = 5000         # up to this many points the dense GP is trained in half a minute or less
@@ -131,6 +132,8 @@ register_model(Model("gp", GP, lambda p: not p.simple or p.dense))
 register_model(Model("vecchia52", VecchiaGP, lambda p: p.simple and not p.dense, {"nu": 2.5}))
 register_model(Model("vecchia", VecchiaGP, lambda p: p.simple and not p.dense))
 register_model(Model("grid", GridGP, lambda p: p.simple and p.D == 2 and p.n >= GRID_MIN_POINTS, alone=True))
+register_model(Model("additive", GP, lambda p: False, {"kernel_function": "additive"}))
+register_model(Model("inducing", InducingGP, lambda p: False))
 register_model(Model("sle", GP, lambda p: False, {"kernel_function": "sle"}))
 
 
