@@ -6,11 +6,11 @@ name: fvGP CI
 
 on:
   push:
-    branches: [ master ]
+    branches: [ main, master ]
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'
   pull_request:
-    branches: [ master ]
+    branches: [ main, master ]
 
 jobs:
   test:
