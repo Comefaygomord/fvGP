@@ -5,6 +5,7 @@ import numpy as np
 from loguru import logger
 from distributed import Client
 from scipy.stats import norm
+from .distributed_solver import DISTRIBUTED_MODE
 from .gp_prior import GPprior
 from .gp_data import GPdata
 from .gp_marginal_likelihood import GPMarginalLikelihood
@@ -307,6 +308,14 @@ class GP:
         * ``"sparseCG"`` — sparse conjugate-gradient iterative solver.
         * ``"sparseMINRES"`` — sparse MINRES iterative solver.
         * ``"sparseSolve"`` — direct sparse solve via scipy.
+        * ``"distributedCG"`` — for a K that does not fit on one machine. K stays on the dask workers,
+          one strip of rows each, and the solve and the log-determinant run there: conjugate
+          gradients with a block Jacobi preconditioner, and stochastic Lanczos quadrature from
+          the same iterations. The client holds vectors only. Results agree with the other modes;
+          on a single machine the gain is memory on the client, not necessarily time. K is cut for
+          the workers present when the GP is created; an append recomputes K. Every worker holds
+          two K strips during training (the current and the trial hyperparameters). See
+          ``examples/cluster`` for a SLURM job and :py:mod:`fvgp.distributed_solver` for the method.
         * ``"low_rank_<r>"`` — for a kernel of known rank r (finite-feature kernels: linear,
           polynomial, truncated bases). K is computed as usual (dense, or sparse under gp2Scale)
           and factored by a rank-r pivoted Cholesky, K = L L^T, at O(N r^2). Solves then use
@@ -406,6 +415,17 @@ class GP:
           as 1/t while its cost grows as t, so it trades accuracy against compute.
           The variance actually achieved is reported by
           :py:meth:`fvgp.gp_marginal_likelihood.GPmarginalLikelihood.log_likelihood_variance`.
+
+        - "random_logdet_seed" : int; default = 0 — ``"distributedCG"`` only: the probes are the same in
+          every evaluation, so that the likelihood estimate is a smooth function of the hyperparameters
+
+        Distributed solver (``linalg_mode="distributedCG"``; it also reads "sparse_cg_tol",
+        "sparse_cg_maxiter", "sparse_krylov_warm_start" and the "random_logdet" targets and probe counts):
+
+        - "distributed_block_size" : int; default = 256 — points per block of the preconditioner. Larger
+          blocks save iterations and probes, and cost 8 x N x block size bytes over the cluster.
+        - "distributed_logdet_tol" : float; default = 1e-2 — relative residual at which a probe stops
+        - "distributed_rhs_block" : int; default = 64 — right-hand sides per conjugate-gradient run
 
         Sparse iterative solver tolerances and iteration limits:
 
@@ -697,6 +717,9 @@ class GP:
                 warnings.warn(f"multi_task_mode='kronecker' brings its own linear algebra; "
                               f"linalg_mode={linalg_mode!r} is ignored.")
                 linalg_mode = None
+        if linalg_mode == DISTRIBUTED_MODE and not gp2Scale:
+            raise ValueError(f"linalg_mode={DISTRIBUTED_MODE!r} keeps K on the workers of a dask cluster: "
+                             f"it needs gp2Scale=True.")
         # Check gp2Scale
         dask_client = self.initialize_gp2Scale_dask_client(gp2Scale, dask_client)
 
@@ -731,7 +754,8 @@ class GP:
                            gp2Scale=gp2Scale,
                            compute_device=compute_device,
                            dask_client=dask_client,
-                           multi_task_mode=multi_task_mode)
+                           multi_task_mode=multi_task_mode,
+                           distributed_solve=linalg_mode == DISTRIBUTED_MODE)
         if self._kronecker and kernel_function is None and self._Euclidean:
             kernel_function = self._default_coregionalization_kernel(args)
             if kernel_function is not None and init_hyperparameters is None and \

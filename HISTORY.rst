@@ -9,6 +9,16 @@ Unreleased
 Changes
 ~~~~~~~
 
+* **Solves and log-determinants on the cluster: ``linalg_mode="distributedCG"``** for gp2Scale. So
+  far the workers evaluated the kernel, but K was collected and solved with on the client. In this
+  mode K stays on the workers in strips of rows, and preconditioned conjugate gradients and the
+  stochastic log-determinant run where the strips are; the client only holds vectors. Tested on
+  several dask processes on one machine, not yet on a cluster of several machines.
+  ``examples/cluster`` has a script and a SLURM job.
+* gp2Scale uses every worker of the dask cluster; some versions of dask list only five to
+  ``client.scheduler_info()``, which fvGP asked before.
+* The posterior covariance of an unpickled gp2Scale GP with the default kernel no longer raises a
+  ``TypeError``.
 * **Split kernels, K = S + U U^T, with S sparse and U of low rank** -- kernels that are dense
   but become sparse once a low-rank far field is taken out. A kernel object that returns S when
   called and has the methods ``low_rank_factor(x, hps)`` (U) and ``full(x1, x2, hps)`` (the
