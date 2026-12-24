@@ -9,6 +9,10 @@ Unreleased
 Changes
 ~~~~~~~
 
+* **A benchmark, ``benchmarks/``.** One command compares versions of fvGP and gpCAM with each other and with
+  scikit-learn, GPyTorch, BoTorch, GPBoost and Optuna over dimensions and sizes, for regression,
+  optimization and mapping. See ``benchmarks/README.md``.
+
 * **Longer length scales by default in 8 and more dimensions.** From 10 points per dimension on, the default
   bounds end at 100 instead of 10 times the range of each input, so that training can turn off inputs that do
   not matter. Results of such GPs trained without ``hyperparameter_bounds`` change. gp2Scale keeps its bounds.
