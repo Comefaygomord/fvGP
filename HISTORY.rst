@@ -34,6 +34,13 @@ Changes
   ``train`` with ``local`` or ``adam`` reuses the factorization when the optimizer asks for the
   gradient at the point whose likelihood it just got. Appending m points is one block update
   instead of m copies of the factor, and posterior variances need one triangular solve, not two.
+* **The stochastic log-determinant is no longer biased.** Its 20 Lanczos steps are too few for an
+  ill-conditioned K+V: log|K+V| came out too large, by 2% at noise 1e-2 and 13% at noise 1e-4 in a test with
+  20000 points, whatever the number of probes and beyond the reported error. A few extra probes now run
+  to the degree the matrix needs, measure that bias, and it is subtracted; the reported variance
+  includes this step. ``args["random_logdet_lanczos_degree"] = 20`` restores the former behavior.
+  ``args["random_logdet_max_lanczos_degree"]`` (500) caps the degree, with a warning when it is not enough.
+  Trained hyperparameters of gp2Scale GPs can change.
 * **Faster** ``linalg_mode="sparseLU"``: the factorization uses that K + V is symmetric and positive
   definite, and an elimination order made for that, by METIS if ``pymetis`` is installed
   (``pip install fvgp[fast]``) and by minimum degree otherwise. ``args["sparse_LU_ordering"]`` selects

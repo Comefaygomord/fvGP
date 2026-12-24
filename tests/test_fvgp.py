@@ -2447,6 +2447,70 @@ def test_random_logdet_stops_at_its_target_for_a_negative_logdet():
     assert abs(estimate - exact) < 6.0, (estimate, exact)
 
 
+def _wendland_plus_noise(n, noise):
+    x = np.random.default_rng(0).random((n, 2))
+    K = wendland_anisotropic_gp2Scale_default(x, x, np.array([1.0, 0.12, 0.12]))
+    KV = (sparse.csr_matrix(K) + noise * sparse.identity(n)).tocsr()
+    return KV, np.linalg.slogdet(KV.toarray())[1]
+
+
+def test_random_logdet_is_unbiased_for_ill_conditioned_matrices():
+    """Too few Lanczos steps make the log-determinant too large, whatever the number of
+    probes. Uncorrected, the default 20 steps are off by many standard errors here."""
+    from fvgp.gp_lin_alg import calculate_random_logdet
+    pytest.importorskip("imate")
+    KV, exact = _wendland_plus_noise(1000, 1e-4)
+    args = {"random_logdet_min_num_samples": 200, "random_logdet_max_num_samples": 200}
+
+    info = {}
+    estimate = calculate_random_logdet(KV, "cpu", args=args, info_out=info)
+    # five standard errors plus the bias the correction may leave
+    assert abs(estimate - exact) < 5.0 * np.sqrt(info["variance"]) + 1e-3 * abs(exact)
+    assert info["lanczos_degree"] == 20 and info["lanczos_bias_degree"] > 40 and info["lanczos_bias"] > 0.0
+
+    former = {}
+    estimate = calculate_random_logdet(KV, "cpu", args={**args, "random_logdet_lanczos_degree": 20}, info_out=former)
+    assert former["lanczos_bias_degree"] is None and former["lanczos_bias"] == 0.0
+    assert estimate - exact > 6.0 * np.sqrt(former["variance"])
+
+    # a fixed degree gets its pilot run from imate
+    estimate = calculate_random_logdet(KV, "cpu", args={"random_logdet_lanczos_degree": 100})
+    assert abs(estimate - exact) < 0.05 * abs(exact)
+
+    # one probe has no variance to report, with the correction or without
+    one = {"random_logdet_min_num_samples": 1, "random_logdet_max_num_samples": 1}
+    info = {}
+    assert np.isfinite(calculate_random_logdet(KV, "cpu", args=one, info_out=info)) and info["variance"] is None
+
+
+def test_lanczos_bias_follows_the_matrix():
+    from fvgp.gp_lin_alg import _lanczos_bias, _more_lanczos_bias, calculate_random_logdet
+    pytest.importorskip("imate")
+    KV, exact = _wendland_plus_noise(500, 1e-1)
+    bias, degree, estimate, remaining = _lanczos_bias(KV, 20, 0.0, 0.01, 10, 500)
+    assert remaining is None and abs(estimate - exact) < 0.2 * abs(exact)
+    worse, exact = _wendland_plus_noise(500, 1e-4)
+    worse_bias, worse_degree, _, _ = _lanczos_bias(worse, 20, 0.0, 0.01, 10, 500)
+    assert worse_degree > degree and worse_bias.min() > bias.max()
+
+    # probes are added until the correction is precise enough, or the most allowed are used
+    target = np.var(worse_bias, ddof=1) / 50
+    more = _more_lanczos_bias(worse, worse_bias, 20, worse_degree, target, 5000)
+    assert len(more) > 8 and np.var(more, ddof=1) / len(more) <= target
+    np.testing.assert_array_equal(more[:8], worse_bias)
+    assert len(_more_lanczos_bias(worse, worse_bias, 20, worse_degree, 0.0, 30)) == 32
+
+    # not converged at the cap: the estimate is returned, and said to be biased
+    with pytest.warns(UserWarning, match="has not converged at the largest allowed Lanczos degree, 35"):
+        calculate_random_logdet(worse, "cpu", args={"random_logdet_max_lanczos_degree": 35})
+
+    # exact as soon as the Krylov spaces are exhausted: three eigenvalues, three steps
+    values = np.repeat([0.5, 1.0, 4.0], 20)
+    bias, degree, estimate, remaining = _lanczos_bias(sparse.diags(values).tocsr(), 20, 0.0, 0.01, 10, 500)
+    assert degree == 3 and remaining is None and np.all(bias == 0.0)
+    np.testing.assert_allclose(estimate, np.log(values).sum(), rtol=1e-10)
+
+
 def test_log_likelihood_variance_exact_vs_stochastic(client):
     """The likelihood must report noise only when it actually has any."""
     np.random.seed(0)
