@@ -9,6 +9,7 @@ GP.md
 fvGP.md
 ggmp.md
 GridGP.md
+VecchiaGP.md
 kernels.md
 gpMCMC.md
 logging.md
@@ -23,7 +24,8 @@ the shape of `y_data` decides, and `multi_task_mode` how several outputs are mod
 fvGP can use [HGDL](https://hgdl.readthedocs.io) optimization on supercomputers for advanced GP use cases.
 
 [GridGP](GridGP.md) is a separate class for very many points in two dimensions, a million and more,
-on an ordinary computer. [Which model?](choosing.md) says when to use what.
+on an ordinary computer. [VecchiaGP](VecchiaGP.md) is one for tens of thousands of points in any
+number of dimensions. [Which model?](choosing.md) says when to use what.
 
 The [fvGP](fvGP.md) class, the multi-task GP of earlier versions, is deprecated since 4.11
 and will be removed in 5.0.0.

@@ -4,7 +4,7 @@ import pytest
 
 import fvgp.vecchia_gp as vecchia_gp
 from fvgp import GP, VecchiaGP
-from fvgp.vecchia_gp import _earlier_neighbors, _nearest, matern32
+from fvgp.vecchia_gp import _earlier_neighbors, _nearest, matern
 
 HPS = np.array([1.3, 0.4, 0.8, 2.0, 0.02])
 
@@ -12,17 +12,17 @@ HPS = np.array([1.3, 0.4, 0.8, 2.0, 0.02])
 def _data(n=300, seed=0):
     rng = np.random.default_rng(seed)
     x = rng.random((n, 3)) * [1.0, 2.0, 1.0]
-    L = np.linalg.cholesky(matern32(x, x, HPS) + 1e-9 * np.eye(n))
+    L = np.linalg.cholesky(matern(x, x, HPS) + 1e-9 * np.eye(n))
     return x, L @ rng.standard_normal(n) + np.sqrt(HPS[-1]) * rng.standard_normal(n), \
         rng.random((40, 3)) * [1.0, 2.0, 1.0]
 
 
 def _dense(x, y, xp, hps=HPS, noise=None):
     """Mean and covariance of the exact posterior, for the prior mean mean(y)."""
-    K = matern32(x, x, hps) + np.diag(np.full(len(x), hps[-1]) if noise is None else noise)
-    k = matern32(x, xp, hps)
+    K = matern(x, x, hps) + np.diag(np.full(len(x), hps[-1]) if noise is None else noise)
+    k = matern(x, xp, hps)
     solved = np.linalg.solve(K, k)
-    return y.mean() + solved.T @ (y - y.mean()), matern32(xp, xp, hps) - k.T @ solved
+    return y.mean() + solved.T @ (y - y.mean()), matern(xp, xp, hps) - k.T @ solved
 
 
 @pytest.mark.parametrize("threads", ["1", "2"])
@@ -60,7 +60,7 @@ def test_converges_with_the_neighbors():
     x, y, xp = _data(1000)
     mean, S = _dense(x, y, xp)
     sd, errors = np.sqrt(np.diag(S)), []
-    K = matern32(x, x, HPS) + HPS[-1] * np.eye(1000)
+    K = matern(x, x, HPS) + HPS[-1] * np.eye(1000)
     r = y - y.mean()
     exact = -0.5 * (r @ np.linalg.solve(K, r) + np.linalg.slogdet(K)[1] + 1000 * np.log(2 * np.pi))
     for m in (5, 20, 80):
@@ -79,7 +79,8 @@ def test_joint_covariance():
     found = gp.posterior_covariance(xp)
     scale = np.sqrt(np.outer(np.diag(S), np.diag(S)))
     assert np.max(np.abs(found["S"] - S) / scale) < 0.1
-    assert np.array_equal(found["v(x)"], np.diag(found["S"]))
+    assert np.allclose(found["v(x)"], np.diag(found["S"]))
+    assert np.array_equal(found["v(x)"], gp.posterior_covariance(xp, variance_only=True)["v(x)"])
     noisy = gp.posterior_covariance(xp, add_noise=True)
     assert np.allclose(noisy["S"] - found["S"], HPS[-1] * np.eye(len(xp)))
     assert np.allclose(noisy["v(x)"], np.diag(noisy["S"]))
@@ -170,3 +171,97 @@ def test_rejects_bad_input():
     with pytest.raises(ValueError, match="shape"): gp.posterior_mean(x[:, :2])
     one = VecchiaGP(x[:1], y[:1], HPS)
     assert np.isfinite(one.log_likelihood()) and np.isclose(one.posterior_mean(x[:1])["m(x)"][0], y[0])
+
+
+def test_the_smoother_kernel():
+    """nu = 5/2: the formula, the gradient and, with all neighbors, the exact likelihood."""
+    x, y, xp = _data(150)
+    r = np.sqrt(5) * np.sqrt((((x[:, None] - xp[None]) / HPS[1:4]) ** 2).sum(-1))
+    assert np.allclose(matern(x, xp, HPS, 2.5), HPS[0] * (1 + r + r * r / 3) * np.exp(-r))
+    gp = VecchiaGP(x, y, HPS, neighbors=149, prediction_neighbors=150, nu=2.5)
+    K = matern(x, x, HPS, 2.5) + HPS[-1] * np.eye(150)
+    rest = y - y.mean()
+    assert np.isclose(gp.log_likelihood(), -0.5 * (rest @ np.linalg.solve(K, rest) + np.linalg.slogdet(K)[1]
+                                                   + 150 * np.log(2 * np.pi)), rtol=1e-10)
+    near = gp._current_neighbors()
+    for i, step in enumerate(1e-5 * np.eye(5)):
+        up, down = (gp._evaluate(HPS * np.exp(s), near)[0] for s in (step, -step))
+        assert np.isclose(gp.log_likelihood_gradient()[i] * HPS[i], (up - down) / 2e-5, rtol=1e-6)
+    assert np.allclose(gp.posterior_mean(xp)["m(x)"], y.mean() + matern(xp, x, HPS, 2.5) @ np.linalg.solve(K, rest))
+    with pytest.raises(ValueError, match="nu"): VecchiaGP(x, y, nu=1)
+
+
+@pytest.mark.parametrize("stored", [0, 4 * 1300 ** 2, 2 ** 31])          # nothing, single, double precision
+def test_the_exact_mean_uses_all_points(monkeypatch, stored):
+    monkeypatch.setattr(vecchia_gp, "_STORED", stored)
+    x, y, xp = _data(1200)
+    mean, S = _dense(x, y, xp)
+    gp = VecchiaGP(x, y, HPS, prediction_neighbors=20)
+    few, exact = (np.max(np.abs(gp.posterior_mean(xp, exact=e)["m(x)"] - mean)) for e in (False, True))
+    assert exact < 1e-3 * np.std(y) < few
+    # kept, until the data change
+    gp._exact_weights = None
+    gp.posterior_mean(xp, exact=True)
+    del gp._exact_weights
+    gp.update_gp_data(x[:100] + 0.5, y[:100])
+    mean = _dense(gp.x_data, gp.y_data, xp)[0]
+    assert np.max(np.abs(gp.posterior_mean(xp, exact=True)["m(x)"] - mean)) < 1e-3 * np.std(y)
+
+
+def test_the_exact_mean_survives_round_off(monkeypatch):
+    """Next to no noise: single precision fails, which is noticed."""
+    monkeypatch.setattr(vecchia_gp, "_STORED", 4 * 1200 ** 2)
+    monkeypatch.setattr(vecchia_gp, "_SINGLE", 0.0)
+    x = np.random.default_rng(0).random((1200, 3))
+    y, hps = np.sin(4 * x).sum(axis=1), np.array([1e3, 3.0, 3.0, 3.0, 1e-4])
+    gp = VecchiaGP(x, y, hps)
+    mean = _dense(x, y, x[:50] + 0.01, hps)[0]
+    assert np.max(np.abs(gp.posterior_mean(x[:50] + 0.01, exact=True)["m(x)"] - mean)) < 1e-3
+
+
+def test_the_exact_mean_warns_when_it_did_not_converge():
+    x, y, _ = _data()
+    with pytest.warns(UserWarning, match="did not converge"): VecchiaGP(x, y, HPS)._exact_weights(tolerance=1e-30)
+
+
+def test_blocks_for_lookahead_acquisitions():
+    """With all neighbors, the joint posterior of the exact GP."""
+    x, y, xp = _data(150)
+    ref, points = xp[:15], xp[15:]
+    mean, S = _dense(x, y, xp)
+    gp = VecchiaGP(x, y, HPS, prediction_neighbors=165)
+    gp.prediction_neighbors = 10 ** 6
+    for _ in range(2):
+        found = gp.posterior_blocks(ref, points)
+        expected = mean[:15], S[:15, :15], mean[15:], np.diag(S)[15:], S[:15, 15:]
+        # conditioned on n of the n + 15 points, all but the farthest ones
+        for a, b in zip(found, expected): assert np.allclose(a, b, atol=0.02)
+    # a reference point asked for again moves with itself
+    _, S, means, variances, cross = gp.posterior_blocks(ref, ref)
+    assert np.allclose(cross, S, rtol=1e-3, atol=1e-6) and np.allclose(variances, np.diag(S), rtol=1e-3, atol=1e-6)
+    assert gp.posterior_blocks(ref, ref[:0])[4].shape == (15, 0)
+
+
+def test_hard_data():
+    """Positions far from zero, clusters, repeated points with next to no noise."""
+    x, y, xp = _data(400)
+    near = VecchiaGP(x, y, HPS, prediction_neighbors=40)
+    far = VecchiaGP(x + 1e7, y, HPS, prediction_neighbors=40)
+    assert np.allclose(far.posterior_mean(xp + 1e7)["m(x)"], near.posterior_mean(xp)["m(x)"], atol=1e-4)
+    # a tight cluster of predictions must not lose the data: no variance above the prior's
+    cluster = np.concatenate([xp[:1] + 1e-3 * np.random.default_rng(0).random((150, 3)), xp])
+    S = near.posterior_covariance(cluster)["S"]
+    assert np.max(np.diag(S)) <= HPS[0] and np.linalg.eigvalsh(S)[0] > -1e-9
+    twice = VecchiaGP(np.concatenate([x, x]), np.concatenate([y, y]), HPS[:4], noise_variances=np.full(800, 1e-300))
+    assert np.isfinite(twice.log_likelihood())
+    assert np.allclose(twice.posterior_mean(x[:20])["m(x)"], y[:20], atol=1e-3)
+
+
+def test_training_in_many_dimensions():
+    rng = np.random.default_rng(0)
+    x = rng.random((900, 7))
+    y = np.sin(3 * x[:, 0]) + x[:, 1] + 0.1 * rng.standard_normal(900)
+    gp = VecchiaGP(x, y, neighbors=15)
+    before = gp.log_likelihood()
+    hps = gp.train(coarse_points=300)
+    assert gp.log_likelihood() > before and hps[1:3].max() < hps[3:8].max() and 0.3 < hps[-1] / 0.01 < 3
