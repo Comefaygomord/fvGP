@@ -2,6 +2,7 @@ import numpy as np
 import inspect
 import warnings
 from .kernels import *
+from .distributed_solver import StripCluster
 from .gp2Scale_covariance import (distributed_covariance, stack_augmented_covariance,
                                   should_distribute, _as_csr)
 from loguru import logger
@@ -106,6 +107,8 @@ class GPprior:
         else:
             self._dm_dh = self._default_dm_dh
 
+        # linalg_mode="distributedCG": the workers' strips of K for the current data and kernel
+        self.strip_cluster = None
         self.x_data_scatter_future = None
         if self.gp2Scale and self.client is not None:
             self.x_data_scatter_future = self._scatter(self.x_data)
@@ -151,6 +154,10 @@ class GPprior:
     @property
     def gp2Scale(self):
         return self.data.gp2Scale
+
+    @property
+    def distributed_solve(self):
+        return self.data.distributed_solve
 
     @property
     def Euclidean(self):
@@ -205,6 +212,9 @@ class GPprior:
 
     def augment_state_data(self):
         """The prior after an append; False if the old block of K had to be recomputed too."""
+        if self.distributed_solve:   # the strips are cut for one data set
+            self.update_state_data()
+            return False
         if self._fit_kernel_to_data():
             logger.debug("The kernel changed with the data: K is recomputed instead of augmented.")
             self.update_state_data()
@@ -231,6 +241,7 @@ class GPprior:
             # Overwrite (no explicit release); the old future is GC'd at a quiet moment.
             self.x_data_scatter_future = self._scatter(self.x_data)
         self._fit_kernel_to_data()
+        self.strip_cluster = None
         self.m, self.K = self._compute_prior(self.x_data, self.hyperparameters)
         self.U = self.compute_low_rank_factor(self.x_data, self.hyperparameters)
         logger.debug("Prior mean and covariance updated after data change.")
@@ -242,7 +253,9 @@ class GPprior:
 
     def compute_prior_covariance_matrix(self, x, hyperparameters):
         """computes the prior covariance matrix from the kernel; S alone for a split kernel"""
-        if self.gp2Scale:
+        if self.distributed_solve:
+            K = self._distributed_strips().covariance(hyperparameters, self.args)
+        elif self.gp2Scale:
             # Every caller of this method hands over the current training set, so the
             # persistent scatter is the right one to slice -- but only reuse it when the
             # lengths agree, in case a caller ever does otherwise. Compare with len() and
@@ -254,6 +267,18 @@ class GPprior:
         else:
             K = self._kernel_block(x, x, hyperparameters)
         return K
+
+    def _distributed_strips(self):
+        """The workers' strips for the current data, made at their first use."""
+        if self.strip_cluster is None:
+            if self.client is None: raise Exception("gp2Scale needs a dask client to compute covariances.")
+            threads = self.client.nthreads()
+            self.strip_cluster = StripCluster(
+                self.client, self.x_data, self.kernel, self.k_n_params, self.batch_size,
+                rowwise=self.gp2Scale_distribution == "rowwise",
+                weights={worker: threads[worker] for worker in self.compute_workers if worker in threads},
+                x_future=self.x_data_scatter_future)
+        return self.strip_cluster
 
     def compute_data_cross_covariance(self, x_pred, hyperparameters):
         """computes k(x_data, x_pred), the cross-covariance the posterior needs.
@@ -273,7 +298,8 @@ class GPprior:
             # count, which is true for any real dataset however few columns are asked for.
             return self._gp2Scale_covariance(self.x_data, x_pred, hyperparameters,
                                              x1_future=self.x_data_scatter_future)
-        return self._kernel_block(self.x_data, x_pred, hyperparameters)
+        k = self._kernel_block(self.x_data, x_pred, hyperparameters)
+        return _as_csr(k) if issparse(k) else k   # a COO block cannot be cut into columns
 
     def compute_covariances(self, x1, x2, hps):
         """computes the covariances via k(x,x'); the full, dense kernel also when it is split"""
@@ -686,6 +712,7 @@ class GPprior:
             K=self.K,
             U=self.U,
             x_data_scatter_future=None,
+            strip_cluster=None,
             _default_mean=self._default_mean,
             user_kernel_grad=self.user_kernel_grad
         )
@@ -693,4 +720,5 @@ class GPprior:
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        if "strip_cluster" not in self.__dict__: self.strip_cluster = None
         if "user_kernel_grad" not in self.__dict__: self.user_kernel_grad = False

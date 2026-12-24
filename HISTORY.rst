@@ -9,6 +9,16 @@ Unreleased
 Changes
 ~~~~~~~
 
+* **Solves and log-determinants on the cluster: ``linalg_mode="distributedCG"``** for gp2Scale. So
+  far the workers evaluated the kernel, but K was collected and solved with on the client. In this
+  mode K stays on the workers in strips of rows, and preconditioned conjugate gradients and the
+  stochastic log-determinant run where the strips are; the client only holds vectors. Tested on
+  several dask processes on one machine, not yet on a cluster of several machines.
+  ``examples/cluster`` has a script and a SLURM job.
+* gp2Scale uses every worker of the dask cluster; some versions of dask list only five to
+  ``client.scheduler_info()``, which fvGP asked before.
+* The posterior covariance of an unpickled gp2Scale GP with the default kernel no longer raises a
+  ``TypeError``.
 * **Millions of points in 2-D on one computer: fvgp.grid_gp.GridGP.** A separate class with a Matern kernel of
   smoothness 1, whose precision matrix on a grid is sparse. The data are read once; every likelihood with its
   exact gradient then costs the same for any number of points. One million points train in 21 s on 4 cores,

@@ -166,6 +166,17 @@ client.run(lambda: None)  # flush pending releases
 
 The `test_gp2Scale` test uses exactly this pattern between linalg-mode iterations.
 
+### Distributed solves (`linalg_mode="distributedCG"`, `fvgp/distributed_solver.py`)
+
+The only mode in which K is never on the client. Needs gp2Scale; `GPdata.distributed_solve` is the flag. The module docstring is the design rationale.
+
+- **`GPprior.K` is a `DistributedMatrix`**, a handle to strips held by one `RowStrip` dask actor per worker; `GPkv.addKV` returns another handle with the noise added, sharing the strips. `GPprior._distributed_strips` makes the `StripCluster` at first use and it is rebuilt whenever the data change (also on append: `augment_state_data` returns False).
+- **Solve and log-determinant come from one run** (`GPkv._distributed_solve_and_logdet`, used by `_solve_state` and `_new_KVlogdet_solve`); the state's log-determinant is kept in `kv.distributed_logdet`. imate is not involved.
+- **No network calls in finalizers.** `_Strips.__del__` only notes its key in `StripCluster.forgotten`; the workers drop those matrices at the next assembly. `StripCluster.selected` must not reference the matrix, or it never dies.
+- **Inside a strip everything is in the spatial order** (`spatial_order`); only `DistributedMatrix` translates. The order is scattered, not recomputed on the workers: `argpartition` may differ between CPU types.
+- `StripCluster(None, ...)` runs the strips in this process: that is how `tests/test_distributed_solver.py` covers the actor code.
+- Verified on several dask processes on one machine only. `dev/distributed_cg_benchmark.py` takes a scheduler address for a real cluster.
+
 ### Iterative-solver acceleration (sparseCG / sparseMINRES / *pre modes)
 
 For `sparseCG`, `sparseMINRES`, `sparseCGpre`, and `sparseMINRESpre`, the user can opt into two orthogonal accelerators via `args` on the `GP` constructor:
