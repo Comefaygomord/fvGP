@@ -19,7 +19,8 @@ from collections import deque
 import numpy as np
 from loguru import logger
 from scipy import sparse
-from scipy.linalg import blas, cho_factor, cholesky, cho_solve, eigh, lapack, solve_triangular
+from scipy.linalg import (blas, cho_factor, cholesky, cho_solve, eigh, eigh_tridiagonal, lapack,
+                          solve_triangular)
 from scipy.sparse import identity
 from scipy.sparse.linalg import cg, minres, onenormest, splu, spsolve, spsolve_triangular
 
@@ -1633,6 +1634,109 @@ def _import_imate_logdet():
     return imate_logdet
 
 
+def _lanczos_log_quadrature(KV, degrees, num_probes):
+    """Stochastic Lanczos quadrature of log|K+V| on ``num_probes`` new random probes, after each
+    of the ascending ``degrees``, all from one Lanczos run.
+
+    Yields
+    ------
+    degree : int
+    samples : np.ndarray of shape (num_probes)
+        One estimate of log|K+V| per probe.
+    exhausted : bool
+        True once the Krylov spaces of all probes are complete; the quadrature is then exact for
+        them at every higher degree, and the run ends.
+    """
+    n = KV.shape[0]
+    v = np.random.default_rng().integers(0, 2, (n, num_probes)) * 2.0 - 1.0
+    v /= np.sqrt(n)
+    previous, beta = np.zeros_like(v), np.zeros(num_probes)
+    # steps each probe made; it stops when its Krylov space is exhausted
+    lengths, active = np.zeros(num_probes, dtype=int), np.ones(num_probes, dtype=bool)
+    diagonals, offdiagonals = [], []
+    degrees = set(degrees)
+    for degree in range(1, max(degrees) + 1):
+        w = KV @ v - beta * previous
+        alpha = np.einsum('ij,ij->j', v, w)
+        w -= alpha * v
+        lengths[active] = degree
+        beta = np.linalg.norm(w, axis=0)
+        active &= beta > 1e-12 * np.abs(alpha)
+        beta[~active] = 0.0
+        diagonals.append(alpha)
+        offdiagonals.append(beta)
+        previous, v = v, np.divide(w, beta, out=np.zeros_like(w), where=active)
+        if degree not in degrees and active.any(): continue
+
+        a, b = np.array(diagonals), np.array(offdiagonals)
+        samples = np.empty(num_probes)
+        for j, m in enumerate(lengths):
+            values, vectors = eigh_tridiagonal(a[:m, j], b[:m - 1, j])
+            samples[j] = n * (vectors[0] ** 2 @ np.log(np.maximum(np.abs(values), 1e-300)))
+        yield degree, samples, not active.any()
+        if not active.any(): return
+
+
+def _lanczos_bias(KV, low_degree, error_atol, error_rtol, min_num_samples, max_degree, num_probes=8):
+    """How much too large the stochastic log-determinant is at ``low_degree`` Lanczos steps.
+
+    With t probes, stochastic Lanczos quadrature has two errors: random noise, which falls as
+    1/sqrt(t) and is reported, and a bias from stopping Lanczos after d steps, which no number
+    of probes removes and nothing reports. For the logarithm the quadrature is always too
+    large, falls with d, and converges roughly as exp(-4 d / sqrt(condition number)), so no
+    fixed d suits every K+V.
+
+    One Lanczos run gives the quadrature of every degree on the way, on the same probes, so the
+    difference between two degrees is nearly free of the probes' noise. The run stops once the
+    decrease still to come, extrapolated geometrically, is a tenth of the error target and a
+    third of the standard error of ``min_num_samples`` probes.
+
+    Returns
+    -------
+    bias : np.ndarray of shape (num_probes)
+        Quadrature at ``low_degree`` minus quadrature at ``degree``, per probe.
+    degree : int
+    logdet : float
+        The estimate from these probes alone, which sets the scale of a relative target.
+    remaining : float or None
+        None if converged; else, at ``max_degree``, the estimated bias left (inf if too few steps to tell).
+    """
+    step, n = 10, KV.shape[0]
+    max_degree = min(int(max_degree), n)
+    low = estimate = decrease = None
+    remaining = np.inf
+    degrees = {*range(step, max_degree + 1, step), low_degree, max_degree}
+    for degree, samples, exhausted in _lanczos_log_quadrature(KV, degrees, num_probes):
+        if low is None and (degree >= low_degree or exhausted): low = samples
+        last_estimate, estimate = estimate, float(samples.mean())
+        if exhausted or degree == n:
+            remaining = None
+            break
+        if last_estimate is None or degree % step: continue   # a shorter last block says nothing
+        last_decrease, decrease = decrease, abs(last_estimate - estimate)
+        if last_decrease is None: continue
+        # never extrapolate with less than a half: the ratio grows towards its limit
+        ratio = min(max(decrease / max(last_decrease, 1e-300), 0.5), 0.99)
+        remaining = decrease * ratio / (1.0 - ratio)
+        target = max(error_atol, error_rtol * abs(estimate))
+        standard_error = samples.std(ddof=1) / np.sqrt(max(min_num_samples, 1))
+        # below 0.1, or 1e-4 of the value, a bias is of no consequence for a likelihood
+        if remaining <= max(min(0.1 * target, 0.3 * standard_error), 1e-4 * abs(estimate), 0.1):
+            remaining = None
+            break
+    return low - samples, degree, estimate, remaining
+
+
+def _more_lanczos_bias(KV, bias, low_degree, degree, target_variance, max_num_samples):
+    """Add probes to ``bias`` until the variance of its mean is at most ``target_variance``."""
+    while len(bias) < max_num_samples and np.var(bias, ddof=1) / len(bias) > target_variance:
+        # at most doubled, and in blocks: every probe holds two vectors as long as the data
+        num_probes = min(len(bias), 64)
+        runs = [samples for _, samples, _ in _lanczos_log_quadrature(KV, (low_degree, degree), num_probes)]
+        bias = np.append(bias, runs[0] - runs[-1])
+    return bias
+
+
 def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
     """Estimate log|det KV| for a sparse matrix via stochastic Lanczos quadrature (imate).
 
@@ -1643,7 +1747,9 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
     compute_device : str
         ``"cpu"`` or ``"gpu"``.
     args : dict, optional
-        Recognized keys include ``random_logdet_lanczos_degree``, the accuracy targets
+        Recognized keys include ``random_logdet_lanczos_degree`` (default "auto": 20,
+        with the bias of so few steps measured on a few probes and subtracted, see
+        :py:func:`_lanczos_bias`; a number is used as it is, uncorrected), the accuracy targets
         ``random_logdet_error_rtol`` (relative to |log|KV||; default 0.01 when neither target
         is given) and ``random_logdet_error_atol`` (absolute; the looser of the two applies),
         and the probe-count bounds
@@ -1652,7 +1758,8 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
         its cost grows as t.
     info_out : dict, optional
         If given, populated with ``variance`` (the variance of the returned estimate),
-        ``num_samples_used``, ``absolute_error`` and ``relative_error``. This is how the
+        ``num_samples_used``, ``absolute_error`` and ``relative_error`` (imate's, of the uncorrected
+        estimate), ``lanczos_degree``, ``lanczos_bias`` (what was subtracted) and ``lanczos_bias_degree``. This is how the
         stochastic estimator reports its own precision to a noise-aware caller.
 
     Returns
@@ -1671,11 +1778,10 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
             "no usable GPU device. Computing on the CPU.",
             stacklevel=2)
 
-    lanczos_degree = 20
     verbose = False
     print_info = False
 
-    if "random_logdet_lanczos_degree" in args: lanczos_degree = args["random_logdet_lanczos_degree"]
+    lanczos_degree = args.get("random_logdet_lanczos_degree", "auto")
     if "random_logdet_verbose" in args: verbose = args["random_logdet_verbose"]
     if "random_logdet_print_info" in args: print_info = args["random_logdet_print_info"]
 
@@ -1688,17 +1794,35 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
     if error_atol is None and error_rtol is None: error_rtol = 0.01
     error_atol = 0.0 if error_atol is None else float(error_atol)
 
+    pilot = bias = None
+    if lanczos_degree == "auto":
+        # Many cheap probes at a low degree, whose bias a few probes at a high degree then remove:
+        # the bias varies far less between probes than the log-determinant itself.
+        max_degree = min(args.get("random_logdet_max_lanczos_degree", 500), KV.shape[0])
+        lanczos_degree = min(20, max_degree)
+        bias, high_degree, pilot, remaining = _lanczos_bias(KV, lanczos_degree, error_atol, error_rtol or 0.0,
+                                                            min_num_samples, max_degree)
+        logger.debug("Lanczos bias of {} measured with degree {} after {} seconds",
+                     bias.mean(), high_degree, time.time() - st)
+        if remaining is not None:
+            warnings.warn(f"The stochastic log-determinant has not converged at the largest allowed Lanczos degree, "
+                          f"{high_degree}: the estimate is probably too large (estimated bias: {remaining:.2g}). "
+                          f"K+V is ill-conditioned; allow a larger args['random_logdet_max_lanczos_degree'], or use "
+                          f"more noise.", stacklevel=2)
+
     # A relative target is never passed to imate: it stops sampling once its error is below
     # max(error_atol, error_rtol * mean) -- the signed mean, not |mean| (imate <= 0.29.11,
     # convergence_tools.cpp) -- so for a negative log-determinant, the common case, a
     # relative target can never be met and every call ran all max_num_samples probes. A
     # short pilot run estimates |log det| instead and converts the relative target into an
-    # absolute one. The pilot only sets the stopping threshold; the returned value comes
-    # from the full run. Unnecessary when the probe count is fixed.
+    # absolute one: the run that measured the bias, or one of imate's. It only sets the
+    # stopping threshold; the returned value comes from the full run. Unnecessary when the
+    # probe count is fixed.
     if error_rtol and max_num_samples > min_num_samples:
-        pilot = imate_logdet(KV, method='slq', min_num_samples=min_num_samples,
-                             max_num_samples=min_num_samples, lanczos_degree=lanczos_degree,
-                             gpu=gpu, plot=False, verbose=False, orthogonalize=0)
+        if pilot is None:
+            pilot = imate_logdet(KV, method='slq', min_num_samples=min_num_samples,
+                                 max_num_samples=min_num_samples, lanczos_degree=lanczos_degree,
+                                 gpu=gpu, plot=False, verbose=False, orthogonalize=0)
         error_atol = max(error_atol, float(error_rtol) * abs(float(pilot)))
 
     logdet, info_slq = imate_logdet(KV, method='slq', min_num_samples=min_num_samples,
@@ -1706,7 +1830,6 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
                                     lanczos_degree=lanczos_degree, error_atol=error_atol,
                                     error_rtol=0.0, gpu=gpu,
                                     return_info=True, plot=False, verbose=verbose, orthogonalize=0)
-    logger.debug("Stochastic Lanczos logdet() compute time: {} seconds", time.time() - st)
     if print_info: logger.debug(info_slq)
     assert np.isscalar(logdet), "stochastic logdet result must be scalar"
     # The estimator knows its own precision: SLQ averages `t` independent Hutchinson
@@ -1716,21 +1839,26 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
     # marginal likelihood rather than making the user estimate it. Reported through an
     # optional out-parameter so the return type stays a bare scalar for every existing
     # caller.
+    n_used = int(info_slq["convergence"]["num_samples_used"])
+    samples = np.asarray(info_slq["convergence"]["samples"], dtype=float)[:n_used]
+    samples = samples[np.isfinite(samples)]
+    variance = float(np.var(samples, ddof=1) / len(samples)) if len(samples) > 1 else None
+    if bias is not None:
+        # a correction as precise as the estimate it corrects; both sets of probes are independent
+        if variance: bias = _more_lanczos_bias(KV, bias, lanczos_degree, high_degree, variance, max_num_samples)
+        logdet = float(logdet - bias.mean())
+        if variance is not None: variance += float(np.var(bias, ddof=1) / len(bias))
     if info_out is not None:
-        try:
-            conv = info_slq["convergence"]
-            n_used = int(conv["num_samples_used"])
-            samples = np.asarray(conv["samples"], dtype=float)[:n_used]
-            samples = samples[np.isfinite(samples)]
-            variance = float(np.var(samples, ddof=1) / len(samples)) if len(samples) > 1 else None
-            info_out.update({
-                "variance": variance,
-                "num_samples_used": n_used,
-                "absolute_error": float(info_slq["error"]["absolute_error"]),
-                "relative_error": float(info_slq["error"]["relative_error"]),
-            })
-        except Exception:  # pragma: no cover
-            info_out.update({"variance": None})
+        info_out.update({
+            "variance": variance,
+            "num_samples_used": n_used,
+            "absolute_error": float(info_slq["error"]["absolute_error"]),
+            "relative_error": float(info_slq["error"]["relative_error"]),
+            "lanczos_degree": lanczos_degree,
+            "lanczos_bias": 0.0 if bias is None else float(bias.mean()),
+            "lanczos_bias_degree": None if bias is None else high_degree,
+        })
+    logger.debug("Stochastic Lanczos logdet() compute time: {} seconds", time.time() - st)
     return logdet
 
 

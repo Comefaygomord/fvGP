@@ -401,7 +401,13 @@ class GP:
 
         Stochastic-Lanczos logdet (sparse modes):
 
-        - "random_logdet_lanczos_degree" : int; default = 20
+        - "random_logdet_lanczos_degree" : int or "auto"; default = "auto" — steps of
+          the Lanczos quadrature. Too few make log|K+V| systematically too large, which more
+          probes do not cure; how many are enough grows with the condition number of K+V.
+          "auto" uses 20 for the many probes and removes their bias, measured at the degree
+          this K+V needs with a few more probes (on the CPU). A number is used as given, uncorrected.
+        - "random_logdet_max_lanczos_degree" : int; default = 500 — the largest degree "auto" may
+          use to measure the bias; a warning says when it was not enough
         - "random_logdet_error_rtol" : float; default = 0.01 — target error relative to
           |log|K+V||. Sampling stops once it is reached or at
           "random_logdet_max_num_samples", whichever comes first. The log marginal

@@ -48,6 +48,13 @@ Changes
   ``train`` with ``local`` or ``adam`` reuses the factorization when the optimizer asks for the
   gradient at the point whose likelihood it just got. Appending m points is one block update
   instead of m copies of the factor, and posterior variances need one triangular solve, not two.
+* **The stochastic log-determinant is no longer biased.** Its 20 Lanczos steps are too few for an
+  ill-conditioned K+V: log|K+V| came out too large, by 2% at noise 1e-2 and 13% at noise 1e-4 in a test with
+  20000 points, whatever the number of probes and beyond the reported error. A few extra probes now run
+  to the degree the matrix needs, measure that bias, and it is subtracted; the reported variance
+  includes this step. ``args["random_logdet_lanczos_degree"] = 20`` restores the former behavior.
+  ``args["random_logdet_max_lanczos_degree"]`` (500) caps the degree, with a warning when it is not enough.
+  Trained hyperparameters of gp2Scale GPs can change.
 * **Faster training.** With 1000 points or more, ``train(method="local")`` (the default) runs its restarts
   on a random quarter of the data, and one more optimization on all the data starts at the best result, in
   logarithmic coordinates and with a 100 times smaller tolerance. 10 to 20 likelihoods of all the data
