@@ -7,7 +7,11 @@ training data have mean 0 and variance 1: every library gets the same numbers.
 `noise` is the standard deviation of the noise relative to that of the function. The real data sets bring their
 own noise, so for them `noise` is None and the error is measured against held-out observations.
 """
+import csv
+import io
 import os
+import urllib.request
+import zipfile
 
 import numpy as np
 
@@ -121,7 +125,31 @@ def _diabetes():
     return load_diabetes(return_X_y=True)
 
 
-REAL = {"terrain": (_terrain, 2, 138632), "diabetes": (_diabetes, 10, 442)}
+def _kaggle(reference, target, leave_out=()):
+    """A table of a public Kaggle data set, without the lines that miss a value. Nothing is stored in the
+    repository because the terms differ from one data set to the next."""
+    def read():
+        request = urllib.request.Request(f"https://www.kaggle.com/api/v1/datasets/download/{reference}",
+                                         headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(request, timeout=60) as answer: archive = zipfile.ZipFile(io.BytesIO(answer.read()))
+        file = next(name for name in archive.namelist() if name.endswith(".csv"))
+        lines = list(csv.reader(io.TextIOWrapper(archive.open(file), "utf-8-sig")))
+        names = [name.strip() for name in lines[0]]
+        keep = [i for i, name in enumerate(names) if name not in leave_out]
+        table = np.array([[float(line[i].strip() or "nan") for i in keep] for line in lines[1:]])
+        table, at = table[np.isfinite(table).all(1)], [names[i] for i in keep].index(target)
+        return np.delete(table, at, axis=1), table[:, at]
+    return read
+
+
+# name: (how to read it, inputs, lines)
+REAL = {"terrain": (_terrain, 2, 138632), "diabetes": (_diabetes, 10, 442),
+        "airfoil": (_kaggle("fedesoriano/airfoil-selfnoise-dataset", "SSPL"), 5, 1503),
+        "concrete": (_kaggle("elikplim/concrete-compressive-strength-data-set", "concrete_compressive_strength"), 8, 1030),
+        "wine": (_kaggle("uciml/red-wine-quality-cortez-et-al-2009", "quality"), 11, 1599),
+        "powerplant": (_kaggle("rinichristy/combined-cycle-power-plant-data-set-uci-data", "PE"), 4, 9568),
+        "california": (_kaggle("camnugent/california-housing-prices", "median_house_value", ("ocean_proximity",)),
+                       8, 20433)}
 
 
 def _add_own_data():
@@ -162,6 +190,7 @@ def load(name):
     if not os.path.exists(path):
         os.makedirs(DATA, exist_ok=True)
         x, y = REAL[name][0]()
+        if x.shape != (REAL[name][2], REAL[name][1]): raise ValueError(f"{name} is not the expected table: {x.shape}")
         np.savez_compressed(path, x=x, y=y)
     with np.load(path) as f:
         return f["x"], f["y"]

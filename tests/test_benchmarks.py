@@ -1,7 +1,9 @@
 """The parts of benchmarks/ that everything else relies on, without any other library."""
 import argparse
+import io
 import os
 import sys
+import zipfile
 
 import numpy as np
 import pytest
@@ -40,6 +42,14 @@ def test_benchmark_scores_of_a_perfect_forecast():
     assert s["nlpd"] == pytest.approx(.5 * np.log(2 * np.pi) + .5, abs=.02)
     assert s["crps"] == pytest.approx(1 / np.sqrt(np.pi), abs=.02)      # the known value for a standard normal
     with pytest.raises(ArithmeticError): problems.score(np.full(5, np.nan), None, np.zeros(5), np.zeros(5))
+
+
+def test_benchmark_reads_a_table_of_kaggle(monkeypatch):
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w") as f: f.writestr("t.csv", "a, y ,kind\n1,2,u\n,3,u\n4 ,5,v\n")
+    monkeypatch.setattr(problems.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(content.getvalue()))
+    x, y = problems._kaggle("owner/name", "y", ("kind",))()
+    assert x.tolist() == [[1.], [4.]] and y.tolist() == [2., 5.]
 
 
 def test_benchmark_plan_trial_and_report():

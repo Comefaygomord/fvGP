@@ -9,6 +9,10 @@ Unreleased
 Changes
 ~~~~~~~
 
+* **A benchmark, ``benchmarks/``.** One command compares versions of fvGP and gpCAM with each other and with
+  scikit-learn, GPyTorch, BoTorch, GPBoost and Optuna over dimensions and sizes, for regression,
+  optimization and mapping. See ``benchmarks/README.md``.
+
 * **The noise is learned by default.** A ``GP`` that gets neither ``noise_variances`` nor a noise function,
   mean function or ``init_hyperparameters``, and uses a kernel of fvGP's choice, has one more
   hyperparameter, the last one: the noise variance of all points. Before, it was fixed at

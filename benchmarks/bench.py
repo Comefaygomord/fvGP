@@ -36,13 +36,13 @@ TOOLS = ["scikit-learn", "matplotlib", "psutil"]
 LOOP = 5
 PROFILES = {
     "quick": dict(timeout=60, regression=[
-        ("forrester franke phases terrain hartmann6 friedman mix20", [200, 1000], [.1], 2),
-        ("terrain mix5", [5000], [.1], 1)],
+        ("forrester franke phases terrain airfoil hartmann6 friedman mix20", [200, 1000], [.1], 2),
+        ("terrain mix5 california", [5000], [.1], 1)],
         optimization=[("branin", [20], [.05], 3), ("hartmann6", [30], [.05], 3)],
         mapping=[("wavy", [40], [.05], 2)]),
     "standard": dict(timeout=300, regression=[
         ("forrester chirp franke wavy phases terrain ishigami hartmann6 borehole friedman diabetes "
-         "field2 field5 field10 mix5 mix10 mix20", [200, 1000, 5000], [.1], 2),
+         "airfoil concrete wine powerplant california field2 field5 field10 mix5 mix10 mix20", [200, 1000, 5000], [.1], 2),
         ("franke phases hartmann6 friedman mix5", [200], [.01, .5], 2),
         ("terrain ishigami mix5 friedman", [20000, 100000], [.1], 1)],
         optimization=[("branin needle", [30], [.01, .2], 5), ("rosenbrock4 ackley5", [50], [.05], 5),
@@ -51,7 +51,7 @@ PROFILES = {
                  ("hartmann6", [100], [.05], 3)]),
     "full": dict(timeout=1800, regression=[
         ("forrester chirp franke wavy phases terrain ishigami hartmann6 borehole friedman diabetes "
-         "field1 field2 field3 field5 field10 field20 field50 mix1 mix2 mix3 mix5 mix10 mix20 mix50",
+         "airfoil concrete wine powerplant california field1 field2 field3 field5 field10 field20 field50 mix1 mix2 mix3 mix5 mix10 mix20 mix50",
          [50, 200, 1000, 5000], [.1], 5),
         ("chirp franke phases ishigami hartmann6 friedman field5 mix5 mix20", [200, 1000], [.01, .5], 5),
         ("chirp terrain wavy phases ishigami field5 mix5 hartmann6 borehole friedman mix20",
@@ -294,6 +294,13 @@ def run(a):
         note(r)
     for t in todo: t.update(threads=threads, machine=machine_id, code=code_of(t, versions[t["env"]]))
     todo = [t for t in todo if key(t) not in done]
+    if not a.dry_run:
+        import problems
+        for name in sorted({t["problem"] for t in todo if t["suite"] == "regression" and problems.is_real(t["problem"])}):
+            try: problems.load(name)        # the first time, some of them are downloaded
+            except Exception as e:
+                print(f"Left out: the data of {name} cannot be read ({type(e).__name__}: {e})")
+                todo = [t for t in todo if t["problem"] != name]
     print(f"{len(todo)} trials to run ({len(done)} lines already there), {machine_text}, {threads} threads, at most "
           f"{timeout:g} s (loops {LOOP} times that) and {memory:.1f} GB each: {a.out}")
     counts = {}
