@@ -39,7 +39,7 @@ from .gp_lin_alg import (_device_cholesky, _device_triangular_solve, _normalize_
                          dense_product)
 from .kernels import _points
 
-MIN_POINTS = 1000     # below, float64 is fast enough
+MIN_POINTS = 500      # below, float64 is as fast
 PIVOTS = 128          # rows of the factor in float64, at most
 CANDIDATES = 512      # random points among which the pivots are chosen
 BLOCK = 512           # size of the diagonal blocks, which are factored and inverted by the library
