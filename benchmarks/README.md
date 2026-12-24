@@ -46,9 +46,11 @@ python bench.py run --suites regression --problems mix5 mix20 --n 1000 5000 --me
 `problems.py`: smooth ones (`franke`, `borehole`), scales that change over the domain (`chirp`, `wavy`), jumps
 (`phases`), narrow wells (`hartmann6`), useless inputs (`friedman`), and two families for any dimension:
 `field5` is a draw from a Matern-3/2 Gaussian process in 5-D, `mix5` has waves, products and an oblique kink that no
-GP here models exactly. Seven data sets are real: `terrain` (138 632 elevations, 2-D), `diabetes` (442 x 10), `airfoil` (1503 x 5),
+GP here models exactly. These data sets are real: `terrain` (138 632 elevations, 2-D), `diabetes` (442 x 10), `airfoil` (1503 x 5),
 `concrete` (1030 x 8), `wine` (1599 x 11), `powerplant` (9568 x 4) and `california` (20 433 x 8). The last five are
-downloaded from Kaggle at their first use, and left out with a message if that fails. For more real data, put `data/NAME.npz` with the arrays `x` (V, D) and `y` (V): `NAME` is then a problem for `--problems`.
+downloaded from Kaggle at their first use, and left out with a message if that fails. Six more come from Hugging Face,
+from a benchmark whose authors found trees to be the best models for tables: `elevators`, `pol`, `ailerons`, `miami`,
+`diamonds` and `house16`. For more real data, put `data/NAME.npz` with the arrays `x` (V, D) and `y` (V): `NAME` is then a problem for `--problems`.
 
 **Optimization**: find the maximum in few noisy measurements. The score is the regret: 0 at the maximum, 1 for an
 average random point.

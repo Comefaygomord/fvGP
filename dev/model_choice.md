@@ -80,9 +80,26 @@ Five problems that were not looked at before, 6000 points, one draw (seed 7), wi
 
 So the comparison finds the large differences and may miss one of a few percent.
 
+## Up to 5000 points: the default kernel or "tabular"
+
+The kernel is described and measured in dev/tabular.md. Mean over two draws of each problem, 1 thread; RMSE and CRPS are
+geometric means, relative to the standard deviation of y and with its noise.
+
+| Problems | choice | RMSE | CRPS | negative log density | coverage of 95 % |
+|---|---|---|---|---|---|
+| 10 real tables, 1000 points | always "gp" | 0.275 | 0.122 | 0.246 | 94.1 % |
+| | always "tabular" | 0.269 | 0.116 | -0.064 | 93.5 % |
+| | compared | 0.271 | 0.117 | -0.058 | 93.8 % |
+| 8 problems of `benchmarks/`, 500 points | always "gp" | 0.177 | 0.094 | -0.351 | 94.8 % |
+| | always "tabular" | 0.168 | 0.090 | -0.384 | 94.4 % |
+| | compared | 0.170 | 0.091 | -0.387 | 94.6 % |
+
+The comparison took "gp" 24 times of 36 and lasted 17 s for 1000 points and 3 to 33 inputs. "gp" is the first of the two, so that a
+tie goes to the kernel with a quarter of the hyperparameters. Always taking "tabular" would have been slightly more accurate here.
+
 ## Limits
 
-- Up to 5000 points there is one candidate, the dense GP with nu = 3/2, until a smoother or a rougher one is registered.
+- Up to 5000 points there is no smoother candidate than nu = 3/2.
 - The comparison sees at most 1000 training points. A model that only becomes better with more data is missed.
 - The left-out points are drawn at random from the data: they say how well the model predicts where the data are.
 - No GPU: the limit of 5000 points holds for a CPU.

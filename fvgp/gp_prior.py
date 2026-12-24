@@ -342,9 +342,12 @@ class GPprior:
         """``sum_ij G_ij dK_ij/dh`` for every hyperparameter h and a symmetric matrix ``G``.
 
         The kernel part of dL/dh with G = dL/dK. One derivative matrix is held at a time, unless
-        the user's ``kernel_function_grad`` returns them all at once; the default kernel needs none.
+        the user's ``kernel_function_grad`` returns them all at once; the default kernel and kernel
+        objects with a method ``contraction(x, hyperparameters, G)`` need none.
         """
         if self.default_kernel: return matern_anisotropic_diff1_contraction(x, hyperparameters, G)
+        if hasattr(self.kernel, "contraction") and not self.user_kernel_grad:
+            return np.asarray(self.kernel.contraction(x, hyperparameters, G), dtype=float)
         directions = range(len(hyperparameters))
         if self.gradient_per_direction: derivatives = (self.dk_dh(x, x, hyperparameters, i) for i in directions)
         elif self.user_kernel_grad:

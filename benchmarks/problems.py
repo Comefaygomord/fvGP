@@ -150,6 +150,17 @@ def _kaggle(reference, target, leave_out=()):
     return read
 
 
+def _hugging_face(name):
+    """A table of the benchmark of Grinsztajn, Oyallon and Varoquaux (https://arxiv.org/abs/2207.08815), chosen by
+    them because trees do well there. The last column is the output."""
+    def read():
+        url = f"https://huggingface.co/datasets/inria-soda/tabular-benchmark/resolve/main/reg_num/{name}.csv"
+        with urllib.request.urlopen(url, timeout=60) as answer:
+            table = np.array([line.split(",") for line in answer.read().decode().split()[1:]], dtype=float)
+        return table[:, :-1], table[:, -1]
+    return read
+
+
 # name: (how to read it, inputs, lines)
 REAL = {"terrain": (_terrain, 2, 138632), "diabetes": (_diabetes, 10, 442),
         "airfoil": (_kaggle("fedesoriano/airfoil-selfnoise-dataset", "SSPL"), 5, 1503),
@@ -157,7 +168,10 @@ REAL = {"terrain": (_terrain, 2, 138632), "diabetes": (_diabetes, 10, 442),
         "wine": (_kaggle("uciml/red-wine-quality-cortez-et-al-2009", "quality"), 11, 1599),
         "powerplant": (_kaggle("rinichristy/combined-cycle-power-plant-data-set-uci-data", "PE"), 4, 9568),
         "california": (_kaggle("camnugent/california-housing-prices", "median_house_value", ("ocean_proximity",)),
-                       8, 20433)}
+                       8, 20433),
+        "elevators": (_hugging_face("elevators"), 16, 16599), "pol": (_hugging_face("pol"), 26, 15000),
+        "ailerons": (_hugging_face("Ailerons"), 33, 13750), "miami": (_hugging_face("MiamiHousing2016"), 13, 13932),
+        "diamonds": (_hugging_face("diamonds"), 6, 53940), "house16": (_hugging_face("house_16H"), 16, 22784)}
 
 
 def _add_own_data():

@@ -15,6 +15,15 @@ Changes
   hyperparameters change**, most with ``n_restarts=1`` and with outputs that are not scaled to variance 1.
   Measurements: ``dev/training_stop.md``.
 
+* **Tables of real data: ``GP(x, y, kernel_function="tabular")``.** Skewed columns, repeated values and steps are where
+  boosted trees used to be more accurate. The new kernel sees every input twice, as it is and as its rank among the
+  data, and adds a rough Matern kernel (nu = 1/2) to the smooth one. On real tables of 500 to 5000 points its errors are
+  smaller on average than those of CatBoost and LightGBM, and its error bars better. ``choose_gp`` compares it with
+  the default kernel up to 5000 points; ``GP`` itself keeps its default. Measurements and limits: ``dev/tabular.md``.
+
+* A kernel object with a method ``contraction(x, hyperparameters, G)``, which returns ``sum_ij G_ij dK_ij/dh`` for all
+  ``h``, trains with its own exact gradient and without storing any derivative matrix.
+
 * **A benchmark, ``benchmarks/``.** One command compares versions of fvGP and gpCAM with each other and with
   scikit-learn, GPyTorch, BoTorch, GPBoost and Optuna over dimensions and sizes, for regression,
   optimization and mapping. See ``benchmarks/README.md``.

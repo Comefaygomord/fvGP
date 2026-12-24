@@ -127,6 +127,7 @@ def register_model(model):
 
 
 register_model(Model("gp", GP, lambda p: not p.simple or p.dense))
+register_model(Model("tabular", GP, lambda p: p.simple and p.dense, {"kernel_function": "tabular"}))
 # nu = 5/2 first: where it is the worse one, its errors are up to 5% larger, against up to 24% the other way round
 register_model(Model("vecchia52", VecchiaGP, lambda p: p.simple and not p.dense, {"nu": 2.5}))
 register_model(Model("vecchia", VecchiaGP, lambda p: p.simple and not p.dense))
@@ -230,7 +231,8 @@ def choose_gp(x_data, y_data, noise_variances=None, model="auto", **kwargs):
     x_data, y_data, noise_variances
         As for :py:class:`fvgp.GP`.
     model : str, optional
-        "auto" (default): :py:func:`choose_model` picks. By hand: "gp", the dense :py:class:`fvgp.GP`; "vecchia" and
+        "auto" (default): :py:func:`choose_model` picks. By hand: "gp", the dense :py:class:`fvgp.GP`; "tabular", the same
+        with the kernel for irregular data, :py:class:`fvgp.tabular.TabularKernel`; "vecchia" and
         "vecchia52", :py:class:`fvgp.VecchiaGP` with a Matern kernel of smoothness 3/2 or 5/2; "grid",
         :py:class:`fvgp.GridGP`; "sle", a GP with the sparse SLE kernel; or any other name in
         ``fvgp.model_choice.MODELS``.
