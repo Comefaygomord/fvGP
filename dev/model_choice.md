@@ -23,12 +23,23 @@ The memory rule counts 6 matrices of n x n: what training takes at its peak (dev
 ## With a CUDA GPU: the dense GP from 2000 to 20 000 points (`"gp_gpu"`)
 
 From dev/gpu_mixed_precision.md, on a Tesla T4: the default training takes 9 to 17 s at 10 000 points and 44 to 79 s at
-20 000, with 0.92 and 2.6 GB on the card. Hence at most 20 000 points, and 10 bytes per entry of K have to be free there.
-The computer has to have 24 bytes per entry free, for the factor in float64 and copies of it; this number is an
-estimate, not a measurement. The lower limit of 2000 points is a judgment too: below, a few seconds are at stake.
+20 000. Hence at most 20 000 points. The lower limit of 2000 points is a judgment: below, a few seconds are at stake.
 
-`_free_gpu_memory` looks for the CUDA driver first. Without one this takes less than a millisecond, and torch, which
-takes seconds to import, is not loaded.
+`choose_model` on such a machine, 5 dimensions, 10 % noise, one draw, noise learned:
+
+| n | chosen | training | error | taken from the card afterwards |
+|---|---|---|---|---|
+| 1000 | gp | 1.7 s | 0.0356 | |
+| 10000 | gp_gpu | 13.8 s | 0.0176 | 1.5 GB |
+| 20000 | gp_gpu | 45.1 s | 0.0140 | 5.4 GB |
+| 21000 | vecchia52 | 19.1 s (4 CPU cores) | 0.0233 | |
+
+The last column includes the memory that torch keeps reserved: up to 15 bytes per entry of K, so the rule asks for 14
+free ones (matrices alone need less, see that file). The computer needed at most 4 bytes per entry; the rule asks for
+24, because K itself, or a fallback to float64, takes more there. That number is an estimate.
+
+`_free_gpu_memory` looks for the CUDA driver first. Without one this takes less than a millisecond, and torch is not
+loaded; with one, the answer took 1.8 s.
 
 ## Two dimensions: GridGP from 300 000 points
 
