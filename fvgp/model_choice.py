@@ -170,6 +170,8 @@ def _many(problem):
 
 register_model(Model("gp", GP, lambda p: not p.simple or (p.dense and not p.dense_on_gpu)))
 register_model(Model("gp_gpu", GP, lambda p: p.dense_on_gpu, {"compute_device": "gpu"}))
+# its kernel is computed on the host, so a GPU changes little for it
+register_model(Model("tabular", GP, lambda p: p.simple and p.dense, {"kernel_function": "tabular"}))
 # nu = 5/2 first: where it is the worse one, its errors are up to 5% larger, against up to 24% the other way round
 register_model(Model("vecchia52", VecchiaGP, _many, {"nu": 2.5}))
 register_model(Model("vecchia", VecchiaGP, _many))
@@ -274,8 +276,10 @@ def choose_gp(x_data, y_data, noise_variances=None, model="auto", **kwargs):
         As for :py:class:`fvgp.GP`.
     model : str, optional
         "auto" (default): :py:func:`choose_model` picks. By hand: "gp", the dense :py:class:`fvgp.GP`; "gp_gpu", the
-        same on a GPU; "vecchia" and "vecchia52", :py:class:`fvgp.VecchiaGP` with a Matern kernel of smoothness 3/2 or
-        5/2; "grid", :py:class:`fvgp.GridGP`; "sle", a GP with the sparse SLE kernel; or any other name in
+        same on a GPU; "tabular", the same with the kernel for irregular data,
+        :py:class:`fvgp.tabular.TabularKernel`; "vecchia" and "vecchia52", :py:class:`fvgp.VecchiaGP` with a Matern
+        kernel of smoothness 3/2 or 5/2; "grid", :py:class:`fvgp.GridGP`; "sle", a GP with the sparse SLE kernel; or
+        any other name in
         ``fvgp.model_choice.MODELS``.
     kwargs
         Further arguments of the class of the model. With "auto" they mean a :py:class:`fvgp.GP`, whose arguments

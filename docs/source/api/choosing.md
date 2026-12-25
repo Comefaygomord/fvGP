@@ -19,8 +19,8 @@ choice.model.name, choice.reason, choice.scores
 
 | Data | Models | Names |
 |---|---|---|
-| Up to 5 000 points, any dimension | Dense [GP](GP.md): Matérn ν = 3/2 | `"gp"` |
-| 2 000 to 20 000 points, one output, with a CUDA GPU (pytorch or cupy installed) that has room for them | The same GP on the GPU | `"gp_gpu"` |
+| Up to 5 000 points, one output | Dense [GP](GP.md): Matérn ν = 3/2, or the [tabular kernel](kernels.md) for tables of real data: skewed or repeated inputs, steps in the output; compared on the data | `"gp"`, `"tabular"` |
+| 2 000 to 20 000 points, one output, with a CUDA GPU (pytorch or cupy installed) that has room for them | The same GP on the GPU; up to 5 000 points compared with the tabular kernel, which runs on the CPU | `"gp_gpu"`, `"tabular"` |
 | More than 5 000 points (or too many for the free memory), one output | [VecchiaGP](VecchiaGP.md): Matérn ν = 3/2 or 5/2, nearest neighbors; compared on the data | `"vecchia52"`, `"vecchia"` |
 | 2 dimensions, 300 000 points or more, one output | [GridGP](GridGP.md): Matérn ν = 1 on a grid | `"grid"` |
 | Several outputs, inputs that are not vectors | GP | `"gp"` |
@@ -50,7 +50,9 @@ register_model(Model("mine", GP, suits=lambda problem: problem.simple and proble
 
 ## Does it choose well?
 
-8 000 points, noise 10 %, error (RMSE) of the two candidates on 11 problems of `benchmarks/`, two draws each, are in `dev/model_choice.md`, with the measurements behind the limits of 5 000, 20 000 (on a GPU) and 300 000 points.
+Up to 5 000 points: on 10 real tables with 1 000 points, two draws each, the error (RMSE) relative to the standard deviation of y was 0.275 with `"gp"`, 0.269 with `"tabular"` and 0.271 with the one chosen; CatBoost, a library of boosted trees, had 0.308.
+
+Above: 8 000 points, noise 10 %, error (RMSE) of the two candidates on 11 problems of `benchmarks/`, two draws each, are in `dev/model_choice.md`, with the measurements behind the limits of 5 000, 20 000 (on a GPU) and 300 000 points.
 
 ## When to use VecchiaGP
 

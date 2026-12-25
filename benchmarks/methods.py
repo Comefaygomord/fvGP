@@ -81,6 +81,16 @@ def fvgp_choose(x, y, threads):
     yield _fvgp_predict(gp)
 
 
+@method("fvgp_tabular", "regression", "ours", note="kernel_function='tabular': values and ranks, smooth and rough")
+def fvgp_tabular(x, y, threads):
+    from fvgp import GP
+    yield
+    try: gp = GP(x, y, kernel_function="tabular")
+    except AssertionError: raise Unsupported("no tabular kernel in this version")
+    gp.train()
+    yield _fvgp_predict(gp)
+
+
 @method("fvgp_sle", "regression", "ours", min_n=2000, note="sparse + low rank kernel")
 def fvgp_sle(x, y, threads):
     try: from fvgp.sle import SLEKernel  # noqa: F401
@@ -251,6 +261,20 @@ def trees(x, y, threads):
     yield
     model = HistGradientBoostingRegressor(random_state=0).fit(x, y)
     yield lambda xt: (model.predict(xt), None)
+
+
+@method("catboost", "regression", "competitors", note="not a GP: CatBoost, one variance from held-out errors")
+def catboost(x, y, threads):
+    from catboost import CatBoostRegressor
+
+    def fit(x, y):
+        return CatBoostRegressor(verbose=0, thread_count=threads, random_seed=0, allow_writing_files=False).fit(x, y)
+    yield
+    part = np.random.default_rng(0).permutation(len(y)) % 5
+    variance = np.mean(np.concatenate([fit(x[part != i], y[part != i]).predict(x[part == i]) - y[part == i]
+                                       for i in range(5)]) ** 2)
+    model = fit(x, y)
+    yield lambda xt: (model.predict(xt), np.full(len(xt), variance))
 
 
 @method("mean", "regression", "competitors", note="floor: the average and the variance of the data")

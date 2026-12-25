@@ -51,7 +51,7 @@ def test_rules():
     big = 1e15
     def names(n, D, outputs=1, memory=big):
         return [m.name for m in MODELS.values() if m.suits(Problem(n, D, outputs, memory))]
-    assert names(100, 3) == names(5000, 3) == ["gp"]
+    assert names(100, 3) == names(5000, 3) == ["gp", "tabular"]
     assert names(5001, 3) == names(10 ** 7, 1) == ["vecchia52", "vecchia"]
     assert names(4000, 3, memory=1e8) == ["vecchia52", "vecchia"]                 # no room for the matrix
     assert names(10 ** 6, 3, outputs=2) == names(10 ** 6, 0) == ["gp"]            # several outputs, or not vectors
@@ -62,12 +62,12 @@ def test_rules_with_a_gpu(monkeypatch):
     monkeypatch.setattr(model_choice, "_free_gpu_memory", lambda: 15e9)
     def names(n, D=3, outputs=1, memory=1e15):
         return [m.name for m in MODELS.values() if m.suits(Problem(n, D, outputs, memory))]
-    assert names(1000) == ["gp"]
-    assert names(3000) == names(20000) == ["gp_gpu"]
+    assert names(1000) == ["gp", "tabular"]
+    assert names(3000) == ["gp_gpu", "tabular"] and names(20000) == ["gp_gpu"]
     assert names(20001) == names(20000, memory=1e9) == ["vecchia52", "vecchia"]
     assert names(3000, outputs=2) == names(3000, D=0) == ["gp"]
     monkeypatch.setattr(model_choice, "_free_gpu_memory", lambda: 1e9)
-    assert names(3000) == ["gp_gpu"] and names(20000) == ["vecchia52", "vecchia"]
+    assert names(3000) == ["gp_gpu", "tabular"] and names(20000) == ["vecchia52", "vecchia"]
 
 
 def test_looking_for_a_gpu(monkeypatch):

@@ -4153,7 +4153,7 @@ def test_prior_rejects_bad_kernel_and_space_combinations():
     else:
         raise AssertionError("a non-Euclidean space without a kernel must be rejected")
 
-    # a name other than "auto", "matern" and "sle" is not a kernel
+    # a name other than "auto", "matern", "sle" and "tabular" is not a kernel
     xx = np.random.rand(10, 2)
     yy = np.sin(np.linalg.norm(xx, axis=1))
     try:

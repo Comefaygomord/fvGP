@@ -27,7 +27,7 @@ SCHEMA = 1
 # The forks carry no version tags, and gpCAM asks for a recent fvGP: these numbers only satisfy pip. What is
 # recorded with the results is the commit.
 PRETEND = {"fvgp": "4.11.99", "gpcam": "8.8.99"}
-COMPETITORS = ["torch", "gpytorch", "botorch", "gpboost", "optuna"]
+COMPETITORS = ["torch", "gpytorch", "botorch", "gpboost", "optuna", "catboost"]
 TOOLS = ["scikit-learn", "matplotlib", "psutil"]
 
 # Regression: (problems, numbers of points, noise levels, seeds). Optimization and mapping: the same, where the
@@ -123,7 +123,7 @@ from importlib import metadata
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 out = {}
-for name in ("fvgp gpcam numpy scipy scikit-learn torch gpytorch botorch gpboost optuna").split():
+for name in ("fvgp gpcam numpy scipy scikit-learn torch gpytorch botorch gpboost optuna catboost").split():
     try: d = metadata.distribution(name)
     except metadata.PackageNotFoundError: continue
     out[name] = d.version
