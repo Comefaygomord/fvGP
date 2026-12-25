@@ -9,6 +9,12 @@ from fvgp.sle import SLEKernel
 pytestmark = pytest.mark.filterwarnings("ignore:Hyperparameters")
 
 
+@pytest.fixture(autouse=True)
+def no_gpu(monkeypatch):
+    """The same choices on a computer with a GPU."""
+    monkeypatch.setattr(model_choice, "_free_gpu_memory", lambda: 0)
+
+
 def _data(n=120, D=2, noise=0.1, seed=0):
     rng = np.random.default_rng(seed)
     x = rng.random((n, D))
@@ -50,6 +56,31 @@ def test_rules():
     assert names(4000, 3, memory=1e8) == ["vecchia52", "vecchia"]                 # no room for the matrix
     assert names(10 ** 6, 3, outputs=2) == names(10 ** 6, 0) == ["gp"]            # several outputs, or not vectors
     assert "grid" in names(10 ** 6, 2) and "grid" not in names(10 ** 6, 3)
+
+
+def test_rules_with_a_gpu(monkeypatch):
+    monkeypatch.setattr(model_choice, "_free_gpu_memory", lambda: 15e9)
+    def names(n, D=3, outputs=1, memory=1e15):
+        return [m.name for m in MODELS.values() if m.suits(Problem(n, D, outputs, memory))]
+    assert names(1000) == ["gp"]
+    assert names(3000) == names(20000) == ["gp_gpu"]
+    assert names(20001) == names(20000, memory=1e9) == ["vecchia52", "vecchia"]
+    assert names(3000, outputs=2) == names(3000, D=0) == ["gp"]
+    monkeypatch.setattr(model_choice, "_free_gpu_memory", lambda: 1e9)
+    assert names(3000) == ["gp_gpu"] and names(20000) == ["vecchia52", "vecchia"]
+
+
+def test_looking_for_a_gpu(monkeypatch):
+    monkeypatch.undo()                                                             # the real functions
+    def load(name): raise OSError(name)
+    monkeypatch.setattr(model_choice.ctypes, "CDLL", load)
+    monkeypatch.setattr(model_choice, "_free_memory_of_engine", lambda: 7)
+    assert model_choice._free_gpu_memory() == 0
+    monkeypatch.setattr(model_choice.ctypes, "CDLL", lambda name: None)            # a driver: now ask the engine
+    assert model_choice._free_gpu_memory() == 7
+    monkeypatch.undo()
+    monkeypatch.setattr(model_choice.gp_lin_alg, "get_gpu_engine", lambda args: None)
+    assert model_choice._free_memory_of_engine() == 0
 
 
 def test_candidates(monkeypatch):
@@ -135,6 +166,9 @@ def test_by_hand():
     gp = choose_gp(x, y, v, model="vecchia52", neighbors=7)
     assert gp.nu == 2.5 and gp.neighbors == 7 and gp.noise_known
     assert isinstance(choose_gp(x, y, model="grid", nodes=30), GridGP)
+    pytest.importorskip("torch")
+    gp = choose_gp(x, y, model="gp_gpu", args={"GPU_engine": "torch", "GPU_device": "cpu"})
+    assert type(gp) is GP and gp.data.compute_device == "gpu"
     assert isinstance(choose_gp(x, y, model="sle").prior.kernel, SLEKernel)
     with pytest.raises(ValueError, match="'auto', 'gp'"): choose_gp(x, y, model="forest")
     with pytest.raises(ValueError, match="name of the choice"): register_model(Model("auto", GP, lambda p: True))
