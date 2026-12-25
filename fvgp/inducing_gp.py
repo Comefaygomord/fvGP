@@ -113,8 +113,8 @@ class InducingGP(VecchiaGP):
     Gaussian process regression for many points of a smooth function, on an ordinary computer.
 
     The kernel is a Gaussian kernel of all inputs plus one Gaussian kernel per input; the prior mean is a constant.
-    The first part is described by its values at ``inducing_points`` positions (see the module), the others exactly. The time per
-    training step grows linearly with the number of points.
+    The first part is described by its values at ``inducing_points`` positions (see the module), the others exactly. The
+    time per training step grows linearly with the number of points.
 
     Made for smooth functions of 2 to some tens of inputs with thousands to hundreds of thousands of points. For rough
     ones use :py:class:`fvgp.VecchiaGP`; for up to a few thousand points ``GP(x, y, kernel_function="additive")``, a
