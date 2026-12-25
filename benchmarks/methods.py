@@ -325,7 +325,11 @@ method("gpcam_nei", "optimization", "ours", note="noisy expected improvement")(_
 method("gpcam_ucb", "optimization", "ours", note="upper confidence bound")(_gpcam("ucb"))
 method("gpcam_vecchia_ei", "optimization", "ours", note="VecchiaGPOptimizer, expected improvement")(
     _gpcam("expected improvement", "VecchiaGPOptimizer"))
+method("gpcam_auto", "optimization", "ours", note="AutoOptimizer picks the model, expected improvement")(
+    _gpcam("expected improvement", "AutoOptimizer"))
 method("gpcam_variance", "mapping", "ours", note="where the posterior variance is largest")(_gpcam("variance"))
+method("gpcam_auto_map", "mapping", "ours", note="AutoOptimizer picks the model, largest posterior variance")(
+    _gpcam("variance", "AutoOptimizer"))
 
 
 def _botorch(acquisition):
