@@ -37,9 +37,11 @@ from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
 from threadpoolctl import threadpool_limits
 
-from .grid_gp import GridGP, _threads
+from . import quasi_newton
+from .grid_gp import _threads
 
 _BLOCK = 2 ** 20                # bytes of one batch of small matrices: about what fits into the cache of a core
+_SCREENING = 12                 # iterations from every start before the best is chosen
 _BRUTE = 6000                   # up to this many points, neighbors are found from all distances
 _STORED = 2 ** 31               # bytes up to which the exact mean stores K
 _SINGLE = 1e-8                  # it may do so in single precision if noise / s^2 > _SINGLE n: round-off adds up to that
@@ -348,9 +350,10 @@ class VecchiaGP:
         Maximize the log marginal likelihood over the logarithms of the hyperparameters. Returns them.
 
         L-BFGS-B starts from the current hyperparameters and two other sets of length scales, on the first
-        ``coarse_points`` points of the random order. The best result climbs on four times as many points each
-        time, until all are used, by quasi-Newton steps that start from the curvature found before. The neighbors
-        are chosen again whenever the length scales have moved; in between the objective is smooth.
+        ``coarse_points`` points of the random order, and the best of them after a few steps goes on. It then climbs on
+        four times as many points each time, until all are used, by quasi-Newton steps that start from the curvature
+        found before. The neighbors are chosen again whenever the length scales have moved; in between the objective is smooth. After appends of
+        less than a fifth of the data only the last steps are done, from the last optimum.
         """
         bounds = self.get_hyperparameter_bounds() if hyperparameter_bounds is None \
             else np.array(hyperparameter_bounds, dtype=float)
@@ -371,25 +374,31 @@ class VecchiaGP:
             value, slope = evaluate(t, near)
             return -value / len(near), -slope / len(near)
 
-        def search(t):
-            for _ in range(3):
+        def search(t, rounds, iterations):
+            for _ in range(rounds):
                 near = self._find_neighbors(np.exp(t), sizes[0], self.neighbors, eps)
                 found = minimize(negative, t, args=(near,), jac=True, method="L-BFGS-B", bounds=bounds,
-                                 options={"maxiter": max_iter, "ftol": 1e-7, "gtol": 1e-6})
+                                 options={"maxiter": iterations, "ftol": 1e-6, "gtol": 1e-5})
                 moved = np.max(np.abs(found.x - t)[1:1 + D])
                 t = found.x
                 if moved < 0.05: break
             return found
 
-        starts = [np.clip(np.log(self.hyperparameters), *bounds.T)]
-        for factor in (0.15, 1.5):
-            other = starts[0].copy()
-            other[1:1 + D] = np.clip(np.log(factor * self._width()), *bounds[1:1 + D].T)
-            starts.append(other)
-        t = min((search(t) for t in starts), key=lambda found: found.fun).x
-        near = self._find_neighbors(np.exp(t), sizes[0], self.neighbors, eps)
-        curvature = GridGP._curvature(lambda t: evaluate(t, near)[1], t, bounds)
-        for before, size in zip(sizes[:1] + sizes, sizes):
+        starts, resume = [np.clip(np.log(self.hyperparameters), *bounds.T)], self._resumed(hyperparameter_bounds)
+        if resume is None:
+            for factor in (0.15, 1.5):
+                other = starts[0].copy()
+                other[1:1 + D] = np.clip(np.log(factor * self._width()), *bounds[1:1 + D].T)
+                starts.append(other)
+            # a few steps tell which start is the best, and only that one goes on
+            t = min((search(t, 1, min(max_iter, _SCREENING)) for t in starts), key=lambda found: found.fun).x
+            t = search(t, 2, max_iter).x
+            near = self._find_neighbors(np.exp(t), sizes[0], self.neighbors, eps)
+            curvature, before = quasi_newton.curvature(lambda t: evaluate(t, near)[1], t, bounds), sizes[0]
+        else:
+            t, curvature, before = starts[0], resume.curvature, resume.points
+            sizes = [size for size in sizes if size > before] or [n]
+        for before, size in zip([before] + sizes, sizes):
             # at (almost) no noise the likelihood of log(noise) is flat, and more data could not raise it again
             if not self.noise_known:
                 t[-1] = np.clip(max(t[-1], np.log(1e-2 * np.var(self.y_data) + 1e-300)), *bounds[-1])
@@ -397,11 +406,27 @@ class VecchiaGP:
             for _ in range(5):
                 near = self._find_neighbors(np.exp(t), size, self.neighbors, eps)
                 old = t
-                t, curvature = GridGP._climb(lambda t: evaluate(t, near), t, curvature, bounds, max_iter)
+                t, _, curvature = quasi_newton.climb(lambda t: evaluate(t, near), t, curvature, bounds, max_iter)
                 if np.max(np.abs(t - old)[1:1 + D]) < 0.05: break
             logger.debug("VecchiaGP training, {} points: hyperparameters {}", size, np.exp(t))
         self.set_hyperparameters(np.exp(t))
+        self._trained = quasi_newton.trained_state(self.hyperparameters, curvature, n, resume)
         return self.get_hyperparameters()
+
+    _start = _trained = None
+
+    def _resume(self, trained):
+        """Let the next ``train()`` go on from ``trained``, the ``_trained`` of such a GP on part of this data, or on data
+        like it, whose hyperparameters this one was made with. The search for a start is left out then, unless the
+        hyperparameters change before or bounds are given."""
+        self._start = trained
+
+    def _resumed(self, hyperparameter_bounds):
+        few_new = self._start is None and quasi_newton.still_good(self._trained, len(self.y_data))
+        start, self._start = self._trained if few_new else self._start, None
+        same = start is not None and hyperparameter_bounds is None and \
+            np.array_equal(start.hyperparameters, self.hyperparameters)
+        return start if same else None
 
     # ---- data --------------------------------------------------------------------------------------------
     def update_gp_data(self, x_new, y_new, noise_variances_new=None, append=True):
@@ -413,6 +438,7 @@ class VecchiaGP:
         if append:
             x, y = np.concatenate([self.x_data, x]), np.append(self.y_data, y)
             if self.noise_known: v = np.append(self.noise_variances, v)
+        else: self._trained = None
         self._set_data(x, y, v)
 
     # ---- posterior ---------------------------------------------------------------------------------------

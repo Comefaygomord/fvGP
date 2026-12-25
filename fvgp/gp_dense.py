@@ -24,6 +24,8 @@ from .kernels import _map_row_blocks, _points
 
 _DEVICE_ROWS = 2048   # rows per block on the GPU, which bounds the temporaries
 PAIRS_MAX_POINTS = 1000   # up to here PairDistances is faster than the kernel in threaded row blocks
+_PAIRS_BLOCK = 1 << 17   # numbers per chunk in PairDistances
+ON_POINTS_BLOCK = 1 << 16   # entries per block for the kernels that can be put on fixed points, several arrays at once
 _DEVICE_BLOCK = 512   # size of the diagonal blocks in the inverse on the GPU
 
 
@@ -178,7 +180,7 @@ class PairDistances:
     (x_i - x_j)^2 does not depend on the hyperparameters, so it is computed once, per dimension and
     for the pairs i < j only. An evaluation is then a weighted sum and one exponential per pair, and
     the gradient reuses both. For ``PAIRS_MAX_POINTS`` points and D dimensions the storage is
-    N^2 / 2 (D + 3) numbers.
+    N^2 / 2 (D + 3) numbers. The pairs are treated in chunks that fit the cache, on all threads.
     """
 
     def __init__(self, x):
@@ -186,20 +188,31 @@ class PairDistances:
         i, j = np.triu_indices(len(x), 1)
         self.n, self.pairs, self.hyperparameters = len(x), i * len(x) + j, None
         self.squares = [(column[i] - column[j]) ** 2 for column in x.T]
+        self.distance, self.exponential = np.empty(len(i)), np.empty(len(i))
+
+    def _chunks(self, work):
+        return _map_row_blocks(work, len(self.pairs), len(self.squares) + 3, block=_PAIRS_BLOCK)
 
     def factor(self, hyperparameters, V):
         """Lower Cholesky factor of K + diag(V); keeps what :py:meth:`contraction` needs."""
-        distance = np.zeros(len(self.pairs))
-        for square, length in zip(self.squares, hyperparameters[1:], strict=False):
-            distance += square * (3.0 / length ** 2)
-        self.distance = np.sqrt(distance, out=distance)
-        self.exponential = np.exp(-distance)
+        self.hyperparameters = None         # until the factorization has succeeded
         KV = np.zeros((self.n, self.n), order="F")
         # the upper triangle of the C-ordered transpose is the lower one of KV, which potrf reads
-        KV.T.reshape(-1)[self.pairs] = hyperparameters[0] * (1.0 + distance) * self.exponential
+        entries, weights = KV.T.reshape(-1), 3.0 / np.asarray(hyperparameters[1:len(self.squares) + 1]) ** 2
+
+        def work(a, b):
+            distance = np.zeros(b - a)
+            for square, weight in zip(self.squares, weights, strict=True): distance += square[a:b] * weight
+            np.sqrt(distance, out=distance)
+            self.distance[a:b] = distance
+            exponential = np.exp(-distance, out=self.exponential[a:b])
+            distance += 1.0
+            distance *= exponential
+            distance *= hyperparameters[0]
+            entries[self.pairs[a:b]] = distance
+        self._chunks(work)
         KV.reshape(-1, order="F")[::self.n + 1] = hyperparameters[0] + V
-        L, info = lapack.dpotrf(KV, lower=1, overwrite_a=1)
-        if info != 0: raise NonPositiveDefiniteError(_short_non_pd_message(f"potrf info = {info}"))
+        L = lower_factor(KV)
         self.hyperparameters = np.array(hyperparameters)
         return L
 
@@ -210,13 +223,25 @@ class PairDistances:
     def contraction(self, hyperparameters, G):
         """:py:func:`fvgp.kernels.matern_anisotropic_diff1_contraction` at the ``hyperparameters`` of the
         last :py:meth:`factor`; reads the upper triangle of ``G``."""
-        W = G.reshape(-1)[self.pairs]
-        W *= self.exponential
+        entries, D = G.reshape(-1), len(self.squares)
+
+        def work(a, b):
+            W = entries[self.pairs[a:b]]
+            W *= self.exponential[a:b]
+            return [np.einsum('i,i->', W, self.distance[a:b]) + W.sum()] + \
+                [np.einsum('i,i->', W, square[a:b]) for square in self.squares]
+        sums = np.sum(self._chunks(work), axis=0)
         gradient = np.zeros(len(hyperparameters))
-        gradient[0] = np.trace(G) + 2.0 * (np.einsum('i,i->', W, self.distance) + W.sum())
-        for i, square in enumerate(self.squares):
-            gradient[i + 1] = 6.0 * hyperparameters[0] / hyperparameters[i + 1] ** 3 * np.einsum('i,i->', W, square)
+        gradient[0] = np.trace(G) + 2.0 * sums[0]
+        gradient[1:D + 1] = 6.0 * hyperparameters[0] / np.asarray(hyperparameters[1:D + 1]) ** 3 * sums[1:]
         return gradient
+
+
+def lower_factor(KV):
+    """Lower Cholesky factor of the column-major ``KV``, of which only the lower triangle is read, in its memory."""
+    L, info = lapack.dpotrf(KV, lower=1, overwrite_a=1)
+    if info != 0: raise NonPositiveDefiniteError(_short_non_pd_message(f"potrf info = {info}"))
+    return L
 
 
 def _is_non_pd(error):

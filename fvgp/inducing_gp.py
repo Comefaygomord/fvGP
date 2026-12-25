@@ -44,8 +44,8 @@ from scipy.optimize import minimize
 from scipy.spatial.distance import cdist
 from threadpoolctl import threadpool_limits
 
-from .grid_gp import GridGP
-from .vecchia_gp import VecchiaGP, _map, _slices
+from . import quasi_newton
+from .vecchia_gp import VecchiaGP, _map, _slices, _SCREENING
 
 _ROWS = 1000                    # rows per block
 _STORED = 2 ** 31               # bytes of K_fu and P_u to keep between the bound and its gradient
@@ -338,10 +338,11 @@ class InducingGP(VecchiaGP):
         """
         Maximize the bound of the log marginal likelihood over the logarithms of the hyperparameters. Returns them.
 
-        L-BFGS-B starts from the current hyperparameters and from shorter length scales, on ``coarse_points``
-        random points with fewer inducing points. The better result climbs on with all points, by quasi-Newton steps
-        that start from the curvature found before. The inducing points are chosen again in between, for the
-        length scales found.
+        L-BFGS-B starts from the current hyperparameters and from shorter length scales, on a quarter of
+        ``coarse_points`` random points with fewer inducing points. The better result climbs on with ``coarse_points``
+        points and then with all, by quasi-Newton steps that start from the curvature found before. The inducing points are chosen again in between, for the
+        length scales found. After appends of less than a fifth of the data only the last steps are done, from the last
+        optimum.
         """
         bounds = self.get_hyperparameter_bounds() if hyperparameter_bounds is None \
             else np.array(hyperparameter_bounds, dtype=float)
@@ -355,33 +356,45 @@ class InducingGP(VecchiaGP):
             try: return self._evaluate(np.exp(t), sums, Z, gradient=True)
             except np.linalg.LinAlgError: return -1e12, np.zeros(len(t))
 
-        def search(t, Z):
+        def part(size):
+            rows = self._order[:size]
+            return self._data_sums(rows), lambda t: self._choose_inducing(np.exp(t), rows, min(self.inducing_points, 200, size))
+
+        def search(t, iterations):
             def negative(t):
                 value, slope = evaluate(t, sums, Z)
-                return -value / len(rows), -slope / len(rows)
+                return -value / size, -slope / size
+            Z = inducing(t)
             return minimize(negative, t, jac=True, method="L-BFGS-B", bounds=bounds,
-                            options={"maxiter": max_iter, "ftol": 1e-6, "gtol": 1e-5, "maxcor": 20})
+                            options={"maxiter": iterations, "ftol": 1e-6, "gtol": 1e-5, "maxcor": 20})
 
-        rows = self._order[:coarse_points]
-        sums, m = self._data_sums(rows), min(self.inducing_points, 200, len(rows))
-        first = np.clip(np.log(self.hyperparameters), *bounds.T)
-        short = first.copy()
-        short[np.r_[1:D + 1, D + 2:2 * D + 2]] -= np.log(3.)
-        found = [search(t, self._choose_inducing(np.exp(t), rows, m)) for t in (first, np.clip(short, *bounds.T))]
-        t = min(found, key=lambda f: f.fun).x
-        # with inducing points for these length scales, and the curvature there
-        Z = self._choose_inducing(np.exp(t), rows, m)
-        t = search(t, Z).x
-        here = evaluate(t, sums, Z)[1]
-        curvature = GridGP._curvature(lambda other: here if other is t else evaluate(other, sums, Z)[1], t, bounds)
-        if len(rows) < n: sums, curvature = self._all(), curvature * (n / len(rows))
+        t, resume = np.clip(np.log(self.hyperparameters), *bounds.T), self._resumed(hyperparameter_bounds)
+        if resume is None:
+            short = t.copy()
+            short[np.r_[1:D + 1, D + 2:2 * D + 2]] -= np.log(3.)
+            size = min(n, coarse_points, max(coarse_points // 4, 500))
+            sums, inducing = part(size)
+            # a few steps tell which start is the best, and only that one goes on
+            t = min((search(t, min(max_iter, _SCREENING)) for t in (t, np.clip(short, *bounds.T))), key=lambda f: f.fun).x
+            t = search(t, max_iter).x
+            Z = inducing(t)                      # for these length scales, and the curvature there
+            curvature = quasi_newton.curvature(lambda t: evaluate(t, sums, Z)[1], t, bounds)
+        else: size, curvature = resume.points, resume.curvature
+        if n > 1.5 * coarse_points and coarse_points > 1.5 * size:              # nearer first, at a lower price
+            sums, inducing = part(coarse_points)
+            Z = inducing(t)
+            t, _, curvature = quasi_newton.climb(lambda t: evaluate(t, sums, Z), t, curvature * (coarse_points / size),
+                                                 bounds, max_iter, gain=.05)
+            size = coarse_points
+        curvature, sums = curvature * (n / size), self._all()
         for _ in range(3):
             old, Z = t, self._choose_inducing(np.exp(t), self._order, min(self.inducing_points, n))
-            t, curvature = GridGP._climb(lambda t: evaluate(t, sums, Z), t, curvature, bounds, max_iter, gain=.05)
+            t, _, curvature = quasi_newton.climb(lambda t: evaluate(t, sums, Z), t, curvature, bounds, max_iter, gain=.2)
             if np.max(np.abs(t - old)[1:D + 1]) < .3: break
         logger.debug("InducingGP training, {} points: hyperparameters {}", n, np.exp(t))
         self.set_hyperparameters(np.exp(t))
         self._Z = Z
+        self._trained = quasi_newton.trained_state(self.hyperparameters, curvature, n, resume)
         return self.get_hyperparameters()
 
     # ---- data --------------------------------------------------------------------------------------------

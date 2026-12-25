@@ -30,7 +30,7 @@ class GPMarginalLikelihood:
         self._keep_evaluation = False
         self._last_evaluation = None
         self._evaluation_error = 0.0
-        self._pairs = None   # PairDistances of a small data set, likewise
+        self._pairs = None   # see kernel_on_points, likewise
 
     ##################################################################
     @property
@@ -112,6 +112,14 @@ class GPMarginalLikelihood:
     @property
     def default_kernel(self):
         return self.prior.default_kernel
+
+    @property
+    def kernel(self):
+        return self.prior.kernel
+
+    @property
+    def user_kernel_grad(self):
+        return self.prior.user_kernel_grad
 
     def hyperparameter_gradient(self, x, hyperparameters, G):
         return self.prior.hyperparameter_gradient(x, hyperparameters, G)
@@ -221,6 +229,16 @@ class GPMarginalLikelihood:
         finally:
             self._keep_evaluation, self._last_evaluation, self._pairs = False, None, None
 
+    def kernel_on_points(self):
+        """What evaluates the kernel on the data at many hyperparameters: PairDistances for the default kernel on few
+        points, ``on_points(x)`` of a kernel object that has it, and None for others."""
+        if self._pairs is None:
+            if self.default_kernel:
+                if len(self.x_data) <= PAIRS_MAX_POINTS: self._pairs = PairDistances(self.x_data)
+            elif hasattr(self.kernel, "on_points") and not self.user_kernel_grad:
+                self._pairs = self.kernel.on_points(self.x_data)
+        return self._pairs
+
     def _evaluate_dense(self, hyperparameters):
         """Prior mean, factor of K + V, and (K+V)^-1 (y - m) at trial hyperparameters."""
         last = self._last_evaluation
@@ -237,9 +255,8 @@ class GPMarginalLikelihood:
         engine = device_engine(self.compute_device, self.args) if self.compute_device == "gpu" else None
         if engine is not None and self.default_kernel and isinstance(V, np.ndarray) and np.ndim(V) == 1:
             factor = DenseFactor.of_default_kernel(self.x_data, hyperparameters, V, engine, self.args)
-        elif self._keep_evaluation and self.compute_device == "cpu" and self.default_kernel and \
-                isinstance(V, np.ndarray) and np.ndim(V) == 1 and len(self.x_data) <= PAIRS_MAX_POINTS:
-            if self._pairs is None: self._pairs = PairDistances(self.x_data)
+        elif self._keep_evaluation and self.compute_device == "cpu" and \
+                isinstance(V, np.ndarray) and np.ndim(V) == 1 and self.kernel_on_points() is not None:
             factor = DenseFactor(self._pairs.factor(hyperparameters, V), None, self.compute_device, self.args)
         else:
             if K is None: K = self.compute_prior_covariance_matrix(self.x_data, hyperparameters)

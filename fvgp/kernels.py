@@ -38,15 +38,24 @@ def _thread_count():
     return os.cpu_count() or 1  # pragma: no cover - platforms without sched_getaffinity
 
 
-def _map_row_blocks(work, n_rows, n_columns):
-    """``[work(start, end), ...]`` over blocks of rows of an (n_rows x n_columns) matrix, in order."""
+_POOLS = {}                  # number of threads: the pool, kept because starting threads takes longer than small blocks
+if hasattr(os, "register_at_fork"): os.register_at_fork(after_in_child=_POOLS.clear)    # threads do not survive a fork
+
+
+def _pool(threads):
+    if threads not in _POOLS: _POOLS[threads] = ThreadPoolExecutor(threads, thread_name_prefix="fvgp")
+    return _POOLS[threads]
+
+
+def _map_row_blocks(work, n_rows, n_columns, block=None):
+    """``[work(start, end), ...]`` over blocks of rows of an (n_rows x n_columns) matrix, in order. ``block`` is
+    the number of entries in one of them. ``work`` must not call this function: it would wait for its own thread."""
     if n_rows * n_columns <= _PARALLEL_ENTRIES: return [work(0, n_rows)]
-    rows = max(1, _BLOCK_ENTRIES // n_columns)
+    rows = max(1, (block or _BLOCK_ENTRIES) // n_columns)
     starts = range(0, n_rows, rows)
     threads = min(_thread_count(), len(starts))
     if threads == 1: return [work(a, min(a + rows, n_rows)) for a in starts]
-    with ThreadPoolExecutor(threads) as pool:
-        return list(pool.map(lambda a: work(a, min(a + rows, n_rows)), starts))
+    return list(_pool(threads).map(lambda a: work(a, min(a + rows, n_rows)), starts))
 
 
 def _in_row_blocks(kernel):

@@ -133,8 +133,16 @@ class Model:
     kwargs: dict = field(default_factory=dict)
     alone: bool = False
 
-    def build(self, x_data, y_data, noise_variances=None, **kwargs):
-        return self.cls(x_data, y_data, noise_variances=noise_variances, **{**self.kwargs, **kwargs})
+    def build(self, x_data, y_data, noise_variances=None, trained=None, **kwargs):
+        """The GP. ``trained``, from a :py:class:`Choice`, lets its first ``train()`` go on from where the comparison
+        ended, which takes a few steps instead of a new search."""
+        kwargs = {**self.kwargs, **kwargs}
+        if trained is None or not hasattr(self.cls, "_resume") or "init_hyperparameters" in kwargs:
+            return self.cls(x_data, y_data, noise_variances=noise_variances, **kwargs)
+        gp = self.cls(x_data, y_data, noise_variances=noise_variances, init_hyperparameters=trained.hyperparameters,
+                      **kwargs)
+        gp._resume(trained)
+        return gp
 
 
 @dataclass(frozen=True)
@@ -150,10 +158,14 @@ class Choice:
     scores : dict
         Mean log predictive density of every candidate that was compared, higher is better; -inf for one that failed.
         Empty if nothing had to be compared.
+    trained : object
+        Where the training of the model ended in the comparison, for ``model.build(..., trained=choice.trained)``. None if
+        there was none.
     """
     model: Model
     reason: str
     scores: dict = field(default_factory=dict)
+    trained: object = None
 
 
 MODELS = {}
@@ -209,11 +221,13 @@ def _splits(n, rng):
 
 
 def _log_density(model, x, y, noise_variances, splits):
-    """log N(y_i; m(x_i), v(x_i)) at every point that ``splits`` leaves out."""
-    found = []
+    """log N(y_i; m(x_i), v(x_i)) at every point that ``splits`` leaves out, and where the last training ended. The parts
+    share most of their points, so each training goes on from the one before."""
+    found, trained = [], None
     for train, test in splits:
-        gp = model.build(x[train], y[train], None if noise_variances is None else noise_variances[train])
+        gp = model.build(x[train], y[train], None if noise_variances is None else noise_variances[train], trained)
         gp.train()
+        trained = getattr(gp, "_trained", None)
         mean = np.reshape(gp.posterior_mean(x[test])["m(x)"], -1)
         known = noise_variances is not None
         v = np.reshape(gp.posterior_covariance(x[test], variance_only=True, add_noise=not known)["v(x)"], -1)
@@ -221,7 +235,7 @@ def _log_density(model, x, y, noise_variances, splits):
         found.append(-0.5 * (np.log(2.0 * np.pi * v) + (y[test] - mean) ** 2 / v))
     found = np.concatenate(found)
     if not np.all(np.isfinite(found)): raise ArithmeticError("a prediction is not finite")
-    return found
+    return found, trained
 
 
 def choose_model(x_data, y_data, noise_variances=None, classes=None, seed=0):
@@ -242,22 +256,23 @@ def choose_model(x_data, y_data, noise_variances=None, classes=None, seed=0):
     ------
     choice : Choice
     """
-    found = candidates(x_data, y_data, classes)
+    suitable = candidates(x_data, y_data, classes)
     n = len(x_data)
-    first = found[0]
-    if len(found) == 1:
+    first = suitable[0]
+    if len(suitable) == 1:
         return Choice(first, f"{first.name}: the only model for this kind and number of data")
     if n < COMPARE_MIN_POINTS:
         return Choice(first, f"{first.name}: {n} points are too few for a comparison")
 
     y = np.reshape(np.asarray(y_data, dtype=float), -1)
     splits = list(_splits(n, np.random.default_rng(seed)))
-    densities, scores = {}, {}
-    for model in found:
+    densities, scores, trained = {}, {}, {}
+    for model in suitable:
         try:
             with warnings.catch_warnings():             # about the part of the data, not about what the user built
                 warnings.simplefilter("ignore")
-                densities[model.name] = _log_density(model, x_data, y, noise_variances, splits)
+                found, trained[model.name] = _log_density(model, x_data, y, noise_variances, splits)
+            densities[model.name] = found
             scores[model.name] = float(np.mean(densities[model.name]))
         except Exception as error:                      # one model that fails must not stop the others
             logger.debug("model choice: {} failed: {!r}", model.name, error)
@@ -270,7 +285,7 @@ def choose_model(x_data, y_data, noise_variances=None, classes=None, seed=0):
     reason = f"{name}: it predicted {len(difference)} left-out points " + \
         ("best" if name == best else f"as well as {best}, within the statistical error")
     logger.debug("model choice: {} {}", reason, scores)
-    return Choice(MODELS[name], reason, scores)
+    return Choice(MODELS[name], reason, scores, trained[name])
 
 
 def choose_gp(x_data, y_data, noise_variances=None, model="auto", **kwargs):
@@ -295,11 +310,11 @@ def choose_gp(x_data, y_data, noise_variances=None, model="auto", **kwargs):
     Return
     ------
     gp : fvgp.GP or fvgp.VecchiaGP or fvgp.GridGP
-        Not trained yet: call ``train()``. All of them have ``train``, ``posterior_mean``, ``posterior_covariance``,
-        ``log_likelihood`` and ``update_gp_data``; the rest of ``GP`` needs a ``GP``. The hyperparameters of one do not
-        carry over to another.
+        Not trained yet: call ``train()``, which goes on from what the comparison found. All of them have ``train``,
+        ``posterior_mean``, ``posterior_covariance``, ``log_likelihood`` and ``update_gp_data``; the rest of ``GP`` needs
+        a ``GP``. The hyperparameters of one do not carry over to another.
     """
-    if model != "auto": chosen = named_model(model)
-    elif kwargs: chosen = MODELS["gp"]
-    else: chosen = choose_model(x_data, y_data, noise_variances).model
-    return chosen.build(x_data, y_data, noise_variances, **kwargs)
+    if model != "auto": return named_model(model).build(x_data, y_data, noise_variances, **kwargs)
+    if kwargs: return MODELS["gp"].build(x_data, y_data, noise_variances, **kwargs)
+    choice = choose_model(x_data, y_data, noise_variances)
+    return choice.model.build(x_data, y_data, noise_variances, choice.trained)

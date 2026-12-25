@@ -366,6 +366,7 @@ def _train(gp, seed=0, **kwargs):
 
 def test_restarts_on_a_subset_reach_the_same_optimum(monkeypatch):
     monkeypatch.setattr("fvgp.gp._SUBSET_MIN_POINTS", 200)
+    monkeypatch.setattr("fvgp.gp._SUBSET_POINTS", 60)
     x, y, rng = _data(240)
     y = y + 0.1 * rng.normal(size=240)
     sizes, train = [], GP.train
@@ -380,6 +381,7 @@ def test_restarts_on_a_subset_reach_the_same_optimum(monkeypatch):
 
 def test_without_a_gp_on_a_subset_all_restarts_use_all_the_data(monkeypatch):
     monkeypatch.setattr("fvgp.gp._SUBSET_MIN_POINTS", 40)
+    monkeypatch.setattr("fvgp.gp._SUBSET_POINTS", 10)
     x, y, _ = _data(40)
 
     def noise(x, hps):
@@ -392,6 +394,7 @@ def test_without_a_gp_on_a_subset_all_restarts_use_all_the_data(monkeypatch):
 
 
 def test_a_subset_of_a_list_of_points_and_a_better_start(monkeypatch):
+    monkeypatch.setattr("fvgp.gp._SUBSET_POINTS", 12)
     points = [[float(i)] for i in range(48)]
 
     def kernel(x1, x2, hps):
@@ -399,11 +402,14 @@ def test_a_subset_of_a_list_of_points_and_a_better_start(monkeypatch):
     gp = GP(points, np.sin(np.arange(48) / 5), np.array([1.0, 2.0]), noise_variances=np.full(48, 1e-2),
             kernel_function=kernel)
     bounds = np.array([[1e-2, 1e2], [1e-1, 1e2]])
-    start = gp._optimum_on_subset(bounds, np.array([1.0, 2.0]), n_restarts=1)
+    start, curvature = gp._optimum_on_subset(bounds, np.array([1.0, 2.0]), n_restarts=2)
+    assert np.all(np.linalg.eigvalsh(curvature) > 0)
     assert gp.log_likelihood(start) >= gp.log_likelihood()
     # the start is kept where the subset does worse
     gp.train(hyperparameter_bounds=bounds, n_restarts=5)
-    np.testing.assert_array_equal(gp._optimum_on_subset(bounds, gp.hyperparameters, max_iter=1), gp.hyperparameters)
+    kept, curvature = gp._optimum_on_subset(bounds, gp.hyperparameters, max_iter=1)
+    np.testing.assert_array_equal(kept, gp.hyperparameters)
+    assert curvature is None
 
 
 def test_local_optimization_in_log_coordinates():

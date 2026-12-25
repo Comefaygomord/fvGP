@@ -9,6 +9,16 @@ Unreleased
 Changes
 ~~~~~~~
 
+* **Training takes about half the time or less, with the same accuracy.** ``train(method="local")``, the default, ends with
+  quasi-Newton steps from a curvature that it measures on few of the data, and leaves starts that are behind after
+  15 iterations (``fvgp.quasi_newton``). The restarts run on a quarter of the data from 500 points on (was 1000).
+  ``choose_gp`` trains the chosen model on from what the comparison found: 1.7 to 10 times faster. ``VecchiaGP`` and
+  ``InducingGP`` follow the same steps. The kernels ``"additive"``, ``"matern52"``, ``"rbf"`` and ``"tabular"`` are 1.5 to
+  3 times faster in training. Little changes for the SLE kernel. Measurements: ``dev/training_speed.md``.
+* **In a loop that appends data and trains, training goes on from the last optimum** instead of searching again from five
+  starts, until there are 1.2 times more points than at the last search. ``train()`` without new data, or with
+  ``n_restarts``, ``init_hyperparameters`` or bounds, always searches. This applies to ``GP``, ``VecchiaGP`` and ``InducingGP``.
+
 * **Dense GPs on the GPU are several times faster and need a quarter of the memory, with the accuracy of
   float64.** With ``compute_device="gpu"`` and at least 500 points, K + V is now factored in float32, except for
   its largest part, and the results are corrected with a few products in float64 (``fvgp.gp_mixed``). On a Tesla T4
