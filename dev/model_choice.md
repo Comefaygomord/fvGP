@@ -20,6 +20,16 @@ One draw each. VecchiaGP trains several times faster, but in 5 and more dimensio
 
 The memory rule counts 6 matrices of n x n: what training takes at its peak (dev/sle_crossover.md).
 
+## With a CUDA GPU: the dense GP from 2000 to 20 000 points (`"gp_gpu"`)
+
+From dev/gpu_mixed_precision.md, on a Tesla T4: the default training takes 9 to 17 s at 10 000 points and 44 to 79 s at
+20 000, with 0.92 and 2.6 GB on the card. Hence at most 20 000 points, and 10 bytes per entry of K have to be free there.
+The computer has to have 24 bytes per entry free, for the factor in float64 and copies of it; this number is an
+estimate, not a measurement. The lower limit of 2000 points is a judgment too: below, a few seconds are at stake.
+
+`_free_gpu_memory` looks for the CUDA driver first. Without one this takes less than a millisecond, and torch, which
+takes seconds to import, is not loaded.
+
 ## Two dimensions: GridGP from 300 000 points
 
 | Problem | n | VecchiaGP, nu = 3/2 | nu = 5/2 | GridGP |
@@ -102,4 +112,5 @@ tie goes to the kernel with a quarter of the hyperparameters. Always taking "tab
 - Up to 5000 points there is no smoother candidate than nu = 3/2.
 - The comparison sees at most 1000 training points. A model that only becomes better with more data is missed.
 - The left-out points are drawn at random from the data: they say how well the model predicts where the data are.
-- No GPU: the limit of 5000 points holds for a CPU.
+- One CUDA GPU was measured, a Tesla T4. Apple GPUs are not used: they have no float64.
+- With a GPU, a kernel registered for `problem.dense` still runs on the CPU, and only up to 5000 points.
