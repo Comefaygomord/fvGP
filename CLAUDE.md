@@ -205,6 +205,14 @@ Both default off so existing behavior is preserved.
 - **Kernels run in row blocks** (`kernels._map_row_blocks`): cache-sized, threaded, `OMP_NUM_THREADS` respected (dask workers set it to 1). Inside a block use ufuncs/`einsum`, not `@`/`vdot`: BLAS threads then fight the block threads and scipy's own BLAS pool (measured: training 200 points took 7 s instead of 0.2 s). Distances subtract before they scale (`seuclidean`), so results do not depend on the blocks.
 - **`gp_dense.PairDistances`** keeps the (x_i - x_j)^2 of all pairs during training (`keep_last_evaluation` only, default kernel, up to `PAIRS_MAX_POINTS`), so one evaluation is a weighted sum and one exp per pair. Above that, threaded row blocks are as fast and need less memory.
 - **One BLAS library per hot path.** numpy and scipy each bring an OpenBLAS; a numpy `@` between matrices right after a scipy solve waits for the other's spinning threads (68 ms instead of 23 ms, in steps of 8 ms). Use `gp_lin_alg.dense_product`.
+- **`gp_mixed.py`: on the GPU, `"Chol"` mode is in mixed precision** from `MIN_POINTS` points on
+  (`args["GPU_precision"]="double"` turns it off). The first `PIVOTS` rows of the factor are in float64, the rest, which
+  is then small, in float32, and O(n^2) products in float64 correct the solve and the log-determinant (module docstring).
+  `gp_mixed.evaluate` returns None if that is not accurate enough, and the float64 path runs. `GPkv.mixed` tells which
+  one made the state; the factor lives on the GPU (`GPkv.mixed_factor`, remade after unpickling and after training, which
+  needs its memory). An append refactors. With the default kernel `prior.K` and `kv.Chol_factor` are computed only if
+  asked for. `MixedFactor.inverse` overwrites the factor. Fresh GPU memory holds anything, NaN included: never
+  `empty(...) * 0`.
 - **Appending** needs only the new rows of K + V (`extend_Chol_factor`); K + V itself is not formed in `"Chol"` mode. `copy_rows` copies on several threads, because page faults of the new array dominate.
 - **`variance_only=True`** takes the prior variances from blocks along the diagonal (`GPposterior._prior_variances`), never the (n_pred x n_pred) matrix.
 - **`SparseLU`**: symmetric mode without pivoting, checked by the sign of the pivots, else the old pivoted COLAMD. `GPkv.LU_ordering` keeps the METIS order for the next factorization.

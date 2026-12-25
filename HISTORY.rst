@@ -9,6 +9,14 @@ Unreleased
 Changes
 ~~~~~~~
 
+* **Dense GPs on the GPU are several times faster and need a quarter of the memory, with the accuracy of
+  float64.** With ``compute_device="gpu"`` and at least 500 points, K + V is now factored in float32, except for
+  its largest part, and the results are corrected with a few products in float64 (``fvgp.gp_mixed``). On a Tesla T4
+  a likelihood with its gradient takes 0.7 s instead of 6.2 s at 10 000 points, and training needs 1 GB there
+  and 2.6 GB at 20 000 points. Where this is not accurate enough float64 takes over by itself;
+  ``args={"GPU_precision": "double"}`` always uses it. With the default kernel, K is no longer computed on the host
+  and predictions run on the GPU. Measurements in dev/gpu_mixed_precision.md.
+
 * **Local training no longer stops short of the optimum.** ``train(method="local")``, the default, ended a run
   once an iteration improved the log-likelihood by less than a fraction ``tolerance``. It now continues once
   from the best result, on the logarithm of the hyperparameters, until the gradient is small. **Trained
