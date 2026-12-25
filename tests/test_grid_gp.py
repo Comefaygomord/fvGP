@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 import fvgp.grid_gp as grid_gp
-from fvgp import GP
+from fvgp import GP, quasi_newton
 from fvgp.grid_gp import GridGP, grid_sizes, matern1, _OFFSETS
 
 HPS = np.array([1.3, 0.25, 0.6, 0.01])
@@ -128,10 +128,10 @@ def test_training_finds_the_maximum_and_the_truth():
 def test_climb_backs_off_and_gives_up():
     bounds = np.array([[-5.0, 5.0]])
     # a quadratic whose curvature is badly underestimated: the first steps overshoot
-    t, _ = GridGP._climb(lambda t: (-50 * t[0] ** 2, -100 * t), np.array([1.0]), np.array([[1.0]]), bounds, 50)
+    t, _, _ = quasi_newton.climb(lambda t: (-50 * t[0] ** 2, -100 * t), np.array([1.0]), np.array([[1.0]]), bounds, 50)
     assert abs(t[0]) < 0.05
     # a gradient that promises what the function does not hold
-    t, _ = GridGP._climb(lambda t: (-t[0], np.ones(1)), np.array([1.0]), np.eye(1), bounds, 50)
+    t, _, _ = quasi_newton.climb(lambda t: (-t[0], np.ones(1)), np.array([1.0]), np.eye(1), bounds, 50)
     assert t[0] == 1.0
 
 

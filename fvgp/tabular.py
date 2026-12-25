@@ -21,8 +21,10 @@ dev/tabular.md has the measurements, against boosted trees and against the alter
 import copy
 
 import numpy as np
+from scipy.linalg import blas
 from scipy.special import ndtri
 
+from .gp_dense import ON_POINTS_BLOCK, lower_factor
 from .gp_lin_alg import dense_product
 from .kernels import _map_row_blocks
 
@@ -159,6 +161,10 @@ class TabularKernel:
             gradient[i + 1:i + 1 + z.shape[1]] = 2.0 * s * squares / lengths ** 3
         return gradient
 
+    def on_points(self, x):
+        """The kernel on fixed points, for training: see :py:class:`_OnPoints`."""
+        return _OnPoints(self, x)
+
     # ---- hyperparameters ---------------------------------------------------------------------------------
     @staticmethod
     def n_hyperparameters(input_dim):
@@ -178,3 +184,70 @@ class TabularKernel:
         spread, variance = self._spread(x), float(np.var(y)) or 1.0
         lower, upper = np.append(1e-5 * variance, 1e-2 * spread), np.append(1e3 * variance, 3e3 * spread)
         return np.column_stack([np.tile(lower, 2), np.tile(upper, 2)])
+
+
+class _OnPoints:
+    """The kernel on the points it is trained on, at one set of hyperparameters after the other: what ``kernel(x, x, h)``
+    and ``kernel.contraction(x, h, G)`` do, for less. The distances and exponentials of the matrix serve the gradient too, only
+    one triangle of the symmetric matrices is touched, and their memory is used again. Matrices are column-major with a
+    valid lower triangle; the rows of their transposes are the columns.
+    """
+
+    def __init__(self, kernel, x):
+        z = kernel.features(x)
+        self.kernel, self.z, self.hyperparameters, n = kernel, z - z.mean(axis=0), None, len(z)
+        self.KV, *self.values = (np.zeros((n, n), order="F") for _ in range(3))
+        self.slopes = [np.zeros((n, n), order="F") for _ in range(2)]
+
+    def factor(self, hyperparameters, V):
+        """Lower Cholesky factor of K + diag(V), in memory that the next call uses again."""
+        self.hyperparameters, KV = None, self.KV
+        for part, (function, _, s, lengths) in enumerate(self.kernel._parts(hyperparameters, self.z.shape[1])):
+            K, slope = self.values[part], self.slopes[part]
+            scaled = self.z / lengths
+            blas.dsyrk(-2.0, np.asfortranarray(scaled), beta=0.0, c=K, lower=1, overwrite_c=1)
+            squares = -0.5 * K.diagonal()
+
+            def work(a, b):
+                d = K.T[a:b, a:]
+                size = squares[a:b, None] + squares[a:]
+                d += size
+                d[np.arange(b - a), np.arange(b - a)] = np.inf      # not one of the close pairs
+                size *= 1e-8                                        # see _distances
+                row, column = np.nonzero(d < size)
+                difference = scaled[row + a] - scaled[column + a]
+                d[row, column] = np.einsum("ij,ij->i", difference, difference)
+                d[np.arange(b - a), np.arange(b - a)] = 0.0
+                np.sqrt(d, out=d)
+                d[:], slope.T[a:b, a:] = function(d)
+                if part == 0: np.multiply(s, d, out=KV.T[a:b, a:])
+                else: KV.T[a:b, a:] += s * d
+            _map_row_blocks(work, *KV.shape, block=ON_POINTS_BLOCK)
+        KV[np.diag_indices(len(KV))] += V
+        L = lower_factor(KV)
+        self.hyperparameters = np.array(hyperparameters)
+        return L
+
+    def evaluated_at(self, hyperparameters):
+        """Whether the last :py:meth:`factor` was at these hyperparameters."""
+        return np.array_equal(self.hyperparameters, hyperparameters)
+
+    def contraction(self, hyperparameters, G):
+        """``kernel.contraction`` at the hyperparameters of the last :py:meth:`factor`; reads the upper triangle of ``G``."""
+        gradient, width = np.zeros(len(hyperparameters)), self.z.shape[1]
+        right = np.asfortranarray(np.column_stack([self.z, np.ones(len(self.z))]))
+        for part, (_, i, s, lengths) in enumerate(self.kernel._parts(hyperparameters, width)):
+            K, W = self.values[part], self.slopes[part]
+
+            def work(a, b):
+                W.T[a:b, a:] *= G[a:b, a:]
+                k = K.T[a:b, a:]
+                k *= G[a:b, a:]
+                corner = k[:, :b - a]
+                return 2.0 * (np.triu(corner, 1).sum() + k[:, b - a:].sum()) + np.trace(corner)
+            gradient[i] = sum(_map_row_blocks(work, *W.shape, block=ON_POINTS_BLOCK))
+            Wz = blas.dsymm(1.0, W, right, lower=1)
+            squares = np.einsum("i,ij,ij->j", Wz[:, -1], self.z, self.z) - np.einsum("ij,ij->j", self.z, Wz[:, :-1])
+            gradient[i + 1:i + 1 + width] = 2.0 * s * squares / lengths ** 3
+        self.hyperparameters = None         # K and W are used up
+        return gradient

@@ -4,10 +4,14 @@ from loguru import logger
 from scipy.optimize import differential_evolution
 from hgdl.hgdl import HGDL
 from scipy.optimize import minimize
+from . import quasi_newton
 from .gp_mcmc import *
 from .gp_actor import _LocalActor, _MCMCActor, _AdamActor, _BOActor, AsyncOptimizer
 from .gp_bo import bayesian_optimize
 warnings.simplefilter("once", UserWarning)
+
+
+SCREENING_ITERATIONS = 15       # of the further starts of a local optimization, before the best one goes on
 
 
 class GPtraining:
@@ -48,6 +52,8 @@ class GPtraining:
               n_restarts=5,
               local_log_scale=False,
               objective_error=None,
+              further_starts=(),
+              details=None,
               bo_args=None,
               dask_client=None,
               info=False):
@@ -108,6 +114,8 @@ class GPtraining:
                 constraints=constraints,
                 log_scale=local_log_scale,
                 objective_error=objective_error,
+                further_starts=further_starts,
+                details=details,
                 info=info)
         ############################
         ####hybrid optimization:####
@@ -687,8 +695,12 @@ class GPtraining:
                        objective_error=None,
                        info=False,
                        callback=None,
-                       early_stop=None):
+                       early_stop=None,
+                       further_starts=(),
+                       details=None):
         """Local optimization from ``n_restarts`` starting points, keeping the best: ``method='local'``.
+
+        ``further_starts`` are starting points that take the place of random ones.
 
         Shared by the synchronous run and the asynchronous actor. ``callback(x, f, start,
         iteration)`` is called after every iteration; ``early_stop()`` returning True ends
@@ -700,7 +712,7 @@ class GPtraining:
         For optimizers that need no Hessian, and without constraints.
 
         Without it, ``L-BFGS-B`` without constraints goes on from the best result, once, in these
-        coordinates. The starts end when an iteration improves the
+        coordinates (all of them, if possible). The starts end when an iteration improves the
         objective by less than the *fraction* ``tolerance`` -- 0.05 for a log-likelihood of 500 --
         which, along a badly scaled hyperparameter, can be far from the optimum. Logarithmic
         coordinates from the start would be faster, but their first long step can end in a poor
@@ -710,6 +722,11 @@ class GPtraining:
         a hyperparameter, whatever its unit. So ``L-BFGS-B`` stops there when no entry exceeds ``100 *
         tolerance`` (``tolerance`` if a hyperparameter is not on that scale), or when an iteration improves
         the objective by less than the fraction ``1e-5 * tolerance``.
+
+        ``details``, for synchronous runs, says that the objective is a negative log-likelihood, where a change of 0.01 means
+        nothing whatever its value. It is a dictionary, and ``details["curvature"]`` is set to the curvature at the result, in logarithmic
+        coordinates. Then the last run is that of :py:func:`climb`, with a third of the evaluations, and as it finishes the
+        work, every start after the first gets ``SCREENING_ITERATIONS`` iterations at first, and more only if that made it the best.
 
         ``objective_error()``, if given, is the numerical error of the last value of the objective. There
         the run also ends once an iteration improves the objective by less than ``10`` times that: the line
@@ -743,14 +760,17 @@ class GPtraining:
         # further starts and the best result kept. They are drawn log-uniformly where the
         # bounds are positive and span a decade (the MCMC's log-scale rule), uniformly
         # elsewhere: log-uniform starts cover all scales, and cut those failures to 7 of 20.
-        starts = [np.asarray(init_hyperparameters, dtype=float)]
+        starts = [np.asarray(init_hyperparameters, dtype=float)] + \
+            [np.clip(start, hyperparameter_bounds[:, 0], hyperparameter_bounds[:, 1]) for start in further_starts]
         wide = resolve_log_scale("auto", hyperparameter_bounds)
-        for _ in range(max(1, int(n_restarts)) - 1):
+        for _ in range(max(1, int(n_restarts)) - len(starts)):
             start = np.random.uniform(hyperparameter_bounds[:, 0], hyperparameter_bounds[:, 1])
             if wide is not None:
                 start[wide] = np.exp(np.random.uniform(np.log(hyperparameter_bounds[wide, 0]),
                                                        np.log(hyperparameter_bounds[wide, 1])))
             starts.append(start)
+        finish_by_climbing = details is not None and logged is None and local_optimizer == "L-BFGS-B" and \
+            not constraints and wide is not None and bool(np.all(wide))
         best = None
         for k, start in enumerate(starts):
             # the first start always runs, so there is a result however early the stop
@@ -788,12 +808,15 @@ class GPtraining:
                 else:
                     problem = dict(fun=lambda u: objective_function(to_theta(u)), x0=to_u(start), jac=gradient_u,
                                    bounds=np.stack([to_u(b) for b in bounds.T], axis=1))
-                OptimumEvaluation = minimize(
-                    **problem,
-                    method=local_optimizer,
-                    callback=progress,
-                    constraints=constraints,
-                    **stop)
+                def run(problem, options):
+                    return minimize(**problem, method=local_optimizer, callback=progress, constraints=constraints,
+                                    **options)
+                if finish_by_climbing and k > 0:
+                    screening = min(SCREENING_ITERATIONS, max_iter)
+                    OptimumEvaluation = run(problem, dict(tol=tolerance, options={"maxiter": screening}))
+                    if OptimumEvaluation["fun"] < best["fun"] and OptimumEvaluation["nit"] >= screening:
+                        OptimumEvaluation = run({**problem, "x0": OptimumEvaluation["x"]}, stop)
+                else: OptimumEvaluation = run(problem, stop)
             if logged is not None: OptimumEvaluation["x"] = to_theta(OptimumEvaluation["x"])
             if OptimumEvaluation["success"]:
                 logger.debug(f"fvGP local optimization successfully concluded with result: "
@@ -803,6 +826,12 @@ class GPtraining:
             if best is None or OptimumEvaluation["fun"] < best["fun"]:
                 best = OptimumEvaluation
         x, f = best["x"], float(best["fun"])
+        if finish_by_climbing:
+            if info: print("fvGP local optimization, continuing from the best result")
+            x, f, details["curvature"] = GPtraining.climb(
+                objective_function, objective_function_gradient, hyperparameter_bounds, x, tolerance=tolerance,
+                max_iter=max_iter, info=info, objective_error=objective_error)
+            return x, f
         polish = local_optimizer == "L-BFGS-B" and not constraints and logged is None and wide is not None
         if polish and not (early_stop is not None and early_stop()):
             if info: print("fvGP local optimization, continuing from the best result")
@@ -815,6 +844,37 @@ class GPtraining:
                 early_stop=early_stop, objective_error=objective_error)
             if polished[1] < f: x, f = polished
         return x, f
+
+    @staticmethod
+    def climb(objective_function, objective_function_gradient, hyperparameter_bounds, x, curvature=None, tolerance=0.0001,
+              max_iter=120, info=False, objective_error=None):
+        """The minimum of a negative log-likelihood near ``x``, by quasi-Newton steps for the logarithms of the
+        hyperparameters (:py:mod:`fvgp.quasi_newton`), until the next one promises less than ``100 * tolerance``: 0.01 in
+        log-likelihood by default, a factor of 1.01 in probability.
+
+        ``curvature`` is that at ``x``, if it is known; else it takes one gradient per hyperparameter. Returns the
+        hyperparameters, the objective and the curvature there.
+        """
+        bounds = np.asarray(hyperparameter_bounds, dtype=float)
+        logs = np.log(bounds)
+
+        def to_theta(t): return np.clip(np.exp(t), bounds[:, 0], bounds[:, 1])
+
+        def evaluate(t):
+            theta = to_theta(t)
+            return -float(objective_function(theta)), lambda: -theta * objective_function_gradient(theta)
+        t = np.log(np.clip(x, bounds[:, 0], bounds[:, 1]))
+        if curvature is None:
+            # the gradient takes what the objective leaves behind, so asking for both costs little more
+            curvature = quasi_newton.curvature(lambda t: evaluate(t)[1](), t, logs)
+        last = [-np.inf]
+
+        def report(t, value, iteration):
+            if info: print(f"fvGP local iteration {iteration}: f(x)= {-value}")
+            gained, last[0] = value - last[0], value
+            return objective_error is not None and gained < 10. * objective_error()     # else it compares rounding errors
+        t, value, curvature = quasi_newton.climb(evaluate, t, curvature, logs, max_iter, gain=100. * tolerance, report=report)
+        return to_theta(t), -value, curvature
 
     @staticmethod
     def adam_optimize(

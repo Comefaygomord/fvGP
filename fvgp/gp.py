@@ -15,7 +15,7 @@ from .gp_training import GPtraining
 from .gp_posterior import GPposterior
 from .gp_kv import GPkv, sequential_linalg_state
 from .kernels import CoregionalizationKernel, COREGIONALIZATION_MAX_OUTPUTS
-from . import sle, smooth_kernels
+from . import quasi_newton, sle, smooth_kernels
 from .tabular import TabularKernel
 import importlib
 warnings.simplefilter("once", UserWarning)
@@ -26,8 +26,8 @@ warnings.simplefilter("once", UserWarning)
 # `_dec_ref` callbacks from the previous GP's scatter activity.
 _GP_INSTANCES_PER_CLIENT = weakref.WeakValueDictionary()
 
-# From this many points on, train() runs its restarts on a quarter of the data
-_SUBSET_MIN_POINTS = 1000
+_SUBSET_MIN_POINTS = 500      # from here on the restarts of GP.train run on a part of the data:
+_SUBSET_POINTS = 250          # on a quarter, but at least on so many points
 
 # TODO: also search below "TODO" 
 
@@ -1141,7 +1141,9 @@ class GP:
         if append:
             # a kernel that follows the data (e.g. new landmarks) changes the old block of K as well
             if not self.prior.augment_state_data(): rank_n_update = False
-        else:self.prior.update_state_data()
+        else:
+            self.prior.update_state_data()
+            self._trained = None
 
         # update likelihood
         self.likelihood.update_state()
@@ -1311,9 +1313,12 @@ class GP:
             single local run regularly stops on a poor plateau: on an 11-hyperparameter GP, 17
             of 20 runs from uniform random starts did, with test errors 6-10 times too large.
             ``n_restarts=1`` runs once from the starting point.
+            By default the search from several points is not repeated in every round of a loop that appends data
+            and trains: training goes on from the last optimum, in a few steps, until there are 1.2 times more data than
+            at the last search. ``train()`` without new data, or with this argument, always searches.
         restart_on_subset : bool, optional
-            For ``method='local'`` with ``n_restarts > 1`` and at least 1000 points: run the restarts
-            on a random quarter of the data, 64 times cheaper per step for a dense GP, and then one
+            For ``method='local'`` with ``n_restarts > 1`` and at least 500 points: run the restarts
+            on a random quarter of the data (at least 250 points), 64 times cheaper per step for a dense GP, and then one
             optimization on all the data, from the result or from the starting point, whichever is
             more likely. That one uses logarithmic coordinates, as described under ``tolerance``.
             Default True. False runs every restart on all the
@@ -1322,9 +1327,11 @@ class GP:
         tolerance : float, optional
             Used as termination criterion for local optimizers. Default = 0.0001. ``method='local'``
             with ``L-BFGS-B`` and no constraints then continues once from the best result, on the
-            logarithm of the hyperparameters whose bounds are positive and span a decade, until no entry
-            of the gradient exceeds ``100 * tolerance``, because the first criterion alone (one iteration
+            logarithms of the hyperparameters, by quasi-Newton steps from the curvature there, until the next step
+            promises less than ``100 * tolerance`` in log-likelihood. The first criterion alone (one iteration
             improves the objective by less than the fraction ``tolerance``) often stops short of the optimum.
+            With a user-defined objective, or bounds that are not positive or span less than a decade, that last run
+            is one of ``L-BFGS-B``, which ends when no entry of the gradient exceeds ``100 * tolerance``.
         max_iter : int, optional
             Maximum number of iterations for global and local optimizers. The default is 10000. With the
             tabular kernel and ``method='local'`` it is 60, and from 3000 points on 60 on a quarter of the data and
@@ -1500,6 +1507,7 @@ class GP:
         # The tabular kernel has a start drawn from the data, from which one run in logarithmic coordinates did
         # better than five with starts drawn from the bounds (dev/tabular.md).
         tabular = isinstance(self._kernel, TabularKernel)
+        defaults = n_restarts is None and init_hyperparameters is None and hyperparameter_bounds is None
         if n_restarts is None: n_restarts = 1 if tabular else 5
         own_max_iter = max_iter is None
         if own_max_iter: max_iter = TabularKernel.MAX_ITER if tabular and method == "local" else 10000
@@ -1620,6 +1628,25 @@ class GP:
         on_subset = (method == "local" and restart_on_subset and (n_restarts > 1 or tabular) and not asynchronous and
                      not user_provided_obj and local_optimizer == "L-BFGS-B" and not constraints and
                      not self._kronecker and len(self.x_data) >= (TabularKernel.SUBSET_MIN_POINTS if tabular else _SUBSET_MIN_POINTS))
+        # training has been here before, on nearly the same data: only the last steps are left. It was this GP in a loop of
+        # measuring and training, or another one (GP._resume)
+        few_new = self._start is None and quasi_newton.still_good(self._trained, len(self.x_data))
+        resume, self._start = self._trained if few_new else self._start, None
+        if not (resume is not None and method == "local" and not asynchronous and not user_provided_obj and defaults and
+                local_optimizer == "L-BFGS-B" and not constraints and np.all(hyperparameter_bounds > 0.) and
+                np.array_equal(resume.hyperparameters, self.hyperparameters)): resume = None
+        # the last run of local training knows that the objective is a log-likelihood, and leaves its curvature here
+        details = None if user_provided_obj or method != "local" else {}
+        curvature = None if resume is None or resume.curvature is None else \
+            resume.curvature * len(self.x_data) / resume.points
+        further_starts = ()
+        if resume is not None:
+            if tabular and 2 * resume.points < len(self.x_data): resume = None      # not converged: see MAX_ITER
+            elif few_new or len(self.x_data) >= _SUBSET_MIN_POINTS: on_subset, n_restarts = False, 1
+            # with few points another sample can have another optimum, so all the starts are tried
+            elif tabular: resume, init_hyperparameters = None, resume.start
+            else: curvature, further_starts = None, [resume.start]
+        first = np.array(init_hyperparameters, dtype=float)
         local_log_scale = "auto" if tabular and local_optimizer == "L-BFGS-B" and not constraints else False
 
         if not asynchronous:
@@ -1632,10 +1659,20 @@ class GP:
                   start = self._optimum_on_subset(hyperparameter_bounds, init_hyperparameters, tolerance=tolerance,
                                                   max_iter=max_iter, n_restarts=n_restarts, info=info)
                   if start is not None:
-                      init_hyperparameters, n_restarts = start, 1
+                      (init_hyperparameters, curvature), n_restarts = start, 1
                       local_log_scale = "auto"
-                      if tabular and own_max_iter: max_iter = TabularKernel.MAX_ITER_AFTER_SUBSET
-              hyperparameters = self.trainer.train(
+              if tabular and own_max_iter and (resume is not None or on_subset and start is not None):
+                  max_iter = TabularKernel.MAX_ITER_AFTER_SUBSET
+              if curvature is not None:
+                  if not few_new:
+                      seen = len(self.x_data) // 4 if resume is None else resume.points
+                      init_hyperparameters, curvature = self._climb_on_parts(
+                          hyperparameter_bounds, init_hyperparameters, curvature, seen, tolerance, max_iter)
+                  hyperparameters, _, details["curvature"] = self.trainer.climb(
+                      objective_function, objective_function_gradient, hyperparameter_bounds, init_hyperparameters,
+                      curvature=curvature, tolerance=tolerance, max_iter=max_iter, info=info,
+                      objective_error=self.marginal_likelihood.evaluation_error)
+              else: hyperparameters = self.trainer.train(
                   objective_function=objective_function,
                   objective_function_gradient=objective_function_gradient,
                   objective_function_hessian=objective_function_hessian,
@@ -1656,6 +1693,8 @@ class GP:
                   n_restarts=n_restarts,
                   local_log_scale=local_log_scale,
                   objective_error=None if user_provided_obj else self.marginal_likelihood.evaluation_error,
+                  further_starts=further_starts,
+                  details=details,
                   bo_args=bo_args,
                   local_optimizer=local_optimizer,
                   global_optimizer=global_optimizer,
@@ -1666,6 +1705,10 @@ class GP:
             if guarded:
                 hyperparameters = self._reject_if_not_improved(
                     method, hyperparameters, incumbent, ll_incumbent)
+            if details is not None:
+                self._trained = quasi_newton.trained_state(
+                    hyperparameters, details.get("curvature"), len(self.x_data), resume if few_new else None,
+                    first if resume is None else resume.start)
             return hyperparameters
         else:
           # in force while the objective is serialized, since that freezes the
@@ -1699,43 +1742,81 @@ class GP:
             return opt_obj
 
     ##################################################################################
+    _start = _trained = None
+
+    def _resume(self, trained):
+        """Let the next ``train()`` go on from ``trained``, the ``_trained`` of a GP of the same kind on part of this data,
+        or on data like it, whose hyperparameters this one was made with. It then takes the last steps only (with few points
+        the start is one more of several), unless the hyperparameters change before or it is called with bounds, a start
+        or a number of restarts."""
+        self._start = trained
+
     def _optimum_on_subset(self, bounds, init_hyperparameters, **training):
         """The more likely, on all the data, of ``init_hyperparameters`` and what ``train(method='local')``
-        finds on a random quarter of the data. None if the GP cannot be built on part of its data,
-        such as with a noise function that returns a vector of fixed length."""
-        def users(function):   # None for the defaults, which are methods of the components
-            return None if getattr(function, "__self__", None) in (self.prior, self.likelihood) else function
-
+        finds on a random quarter of the data, and the curvature expected there, or None. None if the GP cannot be
+        built on part of its data, such as with a noise function that returns a vector of fixed length."""
         n = len(self.x_data)
-        chosen = np.sort(np.random.choice(n, n // 4, replace=False))
-        x, noise = self.x_data, self.data.noise_variances
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                part = GP([x[i] for i in chosen] if isinstance(x, list) else x[chosen],
-                          self.y_data[chosen],
-                          init_hyperparameters=np.array(init_hyperparameters, dtype=float),
-                          noise_variances=None if noise is None else noise[chosen],
-                          # a GPU only starts to pay for more points
-                          compute_device="cpu" if len(chosen) <= PAIRS_MAX_POINTS // 2 else self.data.compute_device,
-                          kernel_function=self.prior.kernel_function or "matern",
-                          kernel_function_grad=users(self.prior._dk_dh),
-                          noise_function=users(self.likelihood.noise_function),
-                          noise_function_grad=users(self.likelihood.noise_function_grad),
-                          prior_mean_function=self.prior.prior_mean_function,
-                          prior_mean_function_grad=users(self.prior._dm_dh),
-                          linalg_mode=self.kv.linalg_mode,
-                          gradient_per_direction=self.data.gradient_per_direction,
-                          args=dict(self.args))
+                part = self._on_part(max(n // 4, min(n, _SUBSET_POINTS)), init_hyperparameters)
                 part.train(hyperparameter_bounds=bounds, method="local", accept_only_if_improved=False, **training)
             # without an argument the likelihood of the hyperparameters in force, which is cached
             known = np.array_equal(init_hyperparameters, self.hyperparameters)
             before = self.log_likelihood(None if known else init_hyperparameters)
             better = self.log_likelihood(part.hyperparameters) > before
-            return part.hyperparameters if better else np.array(init_hyperparameters, dtype=float)
+            curvature = part._trained.curvature
+            if better: return part.hyperparameters, None if curvature is None else curvature * n / len(part.x_data)
+            return np.array(init_hyperparameters, dtype=float), None
         except Exception as e:
             logger.debug("No training on a subset of the data: {}", e)
             return None
+
+    def _on_part(self, size, hyperparameters):
+        """This GP on ``size`` random points of its data."""
+        def users(function):   # None for the defaults, which are methods of the components
+            return None if getattr(function, "__self__", None) in (self.prior, self.likelihood) else function
+
+        chosen = np.sort(np.random.choice(len(self.x_data), size, replace=False))
+        x, noise = self.x_data, self.data.noise_variances
+        return GP([x[i] for i in chosen] if isinstance(x, list) else x[chosen],
+                  self.y_data[chosen],
+                  init_hyperparameters=np.array(hyperparameters, dtype=float),
+                  noise_variances=None if noise is None else noise[chosen],
+                  # a GPU only starts to pay for more points
+                  compute_device="cpu" if len(chosen) <= PAIRS_MAX_POINTS // 2 else self.data.compute_device,
+                  kernel_function=self.prior.kernel_function or "matern",
+                  kernel_function_grad=users(self.prior._dk_dh),
+                  noise_function=users(self.likelihood.noise_function),
+                  noise_function_grad=users(self.likelihood.noise_function_grad),
+                  prior_mean_function=self.prior.prior_mean_function,
+                  prior_mean_function_grad=users(self.prior._dm_dh),
+                  linalg_mode=self.kv.linalg_mode,
+                  gradient_per_direction=self.data.gradient_per_direction,
+                  args=dict(self.args))
+
+    def _climb_on_parts(self, bounds, hyperparameters, curvature, points, tolerance, max_iter):
+        """Come nearer to the optimum of all the data on a half of them (and before, on a quarter, if ``hyperparameters``
+        and ``curvature`` are from far fewer points than that): a step there costs a sixth of one on all.
+        Returns both for all the data."""
+        n = len(self.x_data)
+        for size in (n // 4, n // 2):
+            if size < 1.5 * points or size < _SUBSET_MIN_POINTS: continue
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    part = self._on_part(size, hyperparameters)
+                likelihood = part.marginal_likelihood
+                with likelihood.keep_last_evaluation():
+                    hyperparameters, _, found = self.trainer.climb(
+                        likelihood.neg_log_likelihood, likelihood.neg_log_likelihood_gradient, bounds, hyperparameters,
+                        curvature=curvature * size / n, tolerance=10. * tolerance, max_iter=max_iter,
+                        objective_error=likelihood.evaluation_error)
+                curvature = found * n / size
+            except Exception as e:
+                logger.debug("No training on a part of the data: {}", e)
+                break
+        return hyperparameters, curvature
 
     def _reject_if_not_improved(self, method, hyperparameters, incumbent, ll_incumbent):
         """Roll back to `incumbent` when training moved the likelihood the wrong way.
@@ -1749,10 +1830,10 @@ class GP:
         # likelihood is a noisy observation and a strict `<` near the optimum would reject
         # good proposals about as often as bad ones. Both evaluations carry that noise;
         # the variance of the difference is taken as twice the one we can measure, which
-        # is the reading for the point currently in force. Exact modes report None and the
-        # comparison stays strict.
+        # is the reading for the point currently in force. Exact modes report None and only
+        # round-off is allowed for: training that starts at the optimum ends within it.
         variance = self._log_likelihood_variance()
-        tolerance = 0.0 if variance is None else 3.0 * np.sqrt(2.0 * variance)
+        tolerance = 1e-10 * abs(ll_incumbent) if variance is None else 3.0 * np.sqrt(2.0 * variance)
         if ll_new >= ll_incumbent - tolerance:
             return hyperparameters
         warnings.warn(
@@ -2868,6 +2949,8 @@ class GP:
             trainer=self.trainer,
             posterior=self.posterior,
         )
+        # where training goes on, once there was one
+        state.update({name: self.__dict__[name] for name in ("_start", "_trained") if name in self.__dict__})
         return state
 
     def __setstate__(self, state):

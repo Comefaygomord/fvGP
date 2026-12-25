@@ -19,9 +19,12 @@ Measurements are in dev/smooth_functions.md.
 Every kernel here is an object that is called like a kernel function, ``k(x1, x2, hyperparameters)``, and brings its
 own start values, bounds and gradient. It ignores hyperparameters beyond its own, so they can belong to the noise.
 """
-import numpy as np
-from scipy.linalg import blas, eigh
+from functools import lru_cache
 
+import numpy as np
+from scipy.linalg import blas, lapack
+
+from .gp_dense import ON_POINTS_BLOCK, lower_factor
 from .gp_lin_alg import dense_product
 from .kernels import _map_row_blocks, _points, _scaled_distances
 
@@ -61,6 +64,40 @@ def _squared_distances(z):
     return A
 
 
+@lru_cache(maxsize=256)
+def _chebyshev(r):
+    """The r nodes, and the matrix that turns values there into the coefficients of the first r polynomials."""
+    angle = np.pi * (np.arange(r) + .5) / r
+    transform = 2. / r * np.cos(np.outer(np.arange(r), angle))
+    transform[0] *= .5
+    return np.cos(angle), np.asfortranarray(transform)
+
+
+class _Polynomials:
+    """The Chebyshev polynomials at the values x of one input, as many as were asked for so far."""
+
+    def __init__(self, x):
+        low, high = x.min(), x.max()
+        self.half = .5 * (high - low) or 1.
+        self.u = (x - .5 * (low + high)) / self.half
+        self.T = np.empty((len(x), 0), order="F")
+
+    def up_to(self, r):
+        """Those of degree 0 ... r - 1 in columns."""
+        done = self.T.shape[1]
+        if done < r:
+            T = np.empty((len(self.u), r), order="F")
+            T[:, :done] = self.T
+            for k in range(done, r):
+                if k < 2: T[:, k] = self.u if k else 1.
+                else:
+                    np.multiply(self.u, T[:, k - 1], out=T[:, k])
+                    T[:, k] *= 2.
+                    T[:, k] -= T[:, k - 2]
+            self.T = T
+        return self.T[:, :r]
+
+
 class _GaussianOfOneInput:
     """exp(-(x_i - x_j)^2 / (2 q^2)) for the values x of one input, as T C T^T.
 
@@ -71,38 +108,31 @@ class _GaussianOfOneInput:
     """
 
     def __init__(self, x, q):
-        low, high = x.min(), x.max()
-        half = .5 * (high - low) or 1.
-        self.ratio = ratio = half / q
+        """``x``: the values, or their _Polynomials, which many q can share."""
+        polynomials = x if isinstance(x, _Polynomials) else _Polynomials(x)
+        self.ratio = ratio = polynomials.half / q
         self.q = q
         r = self.r = int(np.ceil(16 + 7.5 * ratio))
-        T = np.empty((len(x), r), order="F")
-        u = (x - .5 * (low + high)) / half
-        T[:, 0], T[:, 1] = 1., u
-        for k in range(2, r): T[:, k] = 2. * u * T[:, k - 1] - T[:, k - 2]
-        self.T = T
-        angle = np.pi * (np.arange(r) + .5) / r
-        nodes = np.cos(angle)
+        self.T = polynomials.up_to(r)
+        nodes, self.transform = _chebyshev(r)
         self.square = (ratio * np.subtract.outer(nodes, nodes)) ** 2     # (x - x')^2 / q^2 at the nodes
-        self.at_nodes = np.exp(-.5 * self.square)
-        self.transform = 2. / r * np.cos(np.outer(np.arange(r), angle))  # values at the nodes -> coefficients
-        self.transform[0] *= .5
+        self.at_nodes = np.asfortranarray(np.exp(-.5 * self.square))
 
-    # Every product here is by scipy's BLAS (dense_product, eigh), however small: numpy's threads would compete with
+    # Every product here is by scipy's BLAS (dense_product, pstrf), however small: numpy's threads would compete with
     # scipy's for the cores, which made training on 200 points 7 times slower on 4 cores.
-    def _in_polynomials(self, at_nodes):
-        return dense_product(dense_product(self.transform, at_nodes), self.transform.T)
-
-    def coefficients(self): return self._in_polynomials(self.at_nodes)
-
-    def coefficients_dq(self): return self._in_polynomials(self.at_nodes * self.square / self.q)
-
     def factor(self):
-        """B with B B^T = T C T^T, without the directions that add nothing."""
-        C = self.coefficients()
-        values, vectors = eigh(.5 * (C + C.T))
-        keep = values > 1e-15 * values[-1]
-        return dense_product(self.T, vectors[:, keep] * np.sqrt(values[keep]))
+        """B with B B^T = T C T^T, without the directions that add nothing: from the Cholesky factorization with
+        pivoting of the kernel at the nodes, which stops where the rest is round-off."""
+        L, pivots, rank, _ = lapack.dpstrf(self.at_nodes, tol=1e-15 * self.r, lower=1)
+        L = np.tril(L)[:, :rank]
+        permuted = np.empty_like(L)
+        permuted[pivots - 1] = L
+        return dense_product(self.T, dense_product(self.transform, permuted))
+
+    def contraction(self, M):
+        """sum_ij G_ij k(x_i, x_j) and its derivative with respect to q, for M = T^T G T."""
+        M = dense_product(dense_product(self.transform.T, M), self.transform) * self.at_nodes
+        return np.sum(M), np.sum(M * self.square) / self.q
 
 
 class StationaryKernel:
@@ -175,11 +205,15 @@ class StationaryKernel:
             k, w = self._unit(W[a:b], derivative=True)
             W[a:b] = w * G[a:b]
             return np.einsum('ij,ij->', k, G[a:b])
-        out[0] = sum(_map_row_blocks(work, *W.shape))
+        out[0] = sum(_map_row_blocks(work, *W.shape, block=ON_POINTS_BLOCK))
         Wz = dense_product(W, np.column_stack([z, np.ones(len(z))]))
         out[1:D + 1] = 2. * h[0] / h[1:D + 1] * (np.einsum('ij,i->j', z * z, Wz[:, D]) -
                                                 np.einsum('ij,ij->j', z, Wz[:, :D]))
         return out
+
+    def on_points(self, x):
+        """The kernel on fixed points, for training: see :py:class:`_OnPoints`."""
+        return _OnPoints(self, x)
 
     def default_hyperparameters(self, x, y):
         """Length scales that keep typical points correlated: distances grow with the square root of D."""
@@ -231,8 +265,9 @@ class AdditiveKernel(StationaryKernel):
         for i, part in enumerate(parts):
             M = dense_product(part.T.T, GT[:, a:a + part.r])
             a += part.r
-            out[D + 1] += np.sum(M * part.coefficients()) / D
-            out[D + 2 + i] = h[D + 1] / D * np.sum(M * part.coefficients_dq())
+            value, slope = part.contraction(M)
+            out[D + 1] += value / D
+            out[D + 2 + i] = h[D + 1] / D * slope
         return out
 
     def default_hyperparameters(self, x, y):
@@ -241,6 +276,80 @@ class AdditiveKernel(StationaryKernel):
     def default_bounds(self, x, y):
         r, v = _ranges(x), _variance(y)
         return np.vstack([super().default_bounds(x, y), [1e-4 * v, 1e3 * v], np.column_stack([r / 30., 100. * r])])
+
+
+class _OnPoints:
+    """A kernel of this module on the points it is trained on, at one set of hyperparameters after the other.
+
+    It does what ``kernel(x, x, h)`` and ``kernel.contraction(x, h, G)`` do, for less: one evaluation of the exponential serves
+    the matrix and its gradient, only one triangle of the symmetric matrices is touched, and their memory is used
+    again. Below, matrices are column-major with a valid lower triangle, and their transposes, whose rows are
+    the columns, have a valid upper one.
+    """
+
+    def __init__(self, kernel, x):
+        x = np.asarray(x, dtype=float)
+        self.kernel, self.hyperparameters, (n, D) = kernel, None, x.shape
+        self.x = x - x.mean(0)
+        self.KV, self.K, self.W = (np.zeros((n, n), order="F") for _ in range(3))
+        self.additive = isinstance(kernel, AdditiveKernel)
+        self.polynomials = [_Polynomials(column) for column in x.T] if self.additive else []
+
+    def factor(self, hyperparameters, V):
+        """Lower Cholesky factor of K + diag(V), in memory that the next call uses again."""
+        self.hyperparameters = None
+        h, D = self.kernel._check(hyperparameters, self.x), self.x.shape[1]
+        KV, unit = self.KV, self.kernel._unit
+        blas.dsyrk(-2., np.asfortranarray(self.x / h[1:D + 1]), beta=0., c=KV, lower=1, overwrite_c=1)
+        norm = -.5 * KV.diagonal()
+
+        def work(a, b):
+            square = KV.T[a:b, a:]
+            square += norm[a:b, None]
+            square += norm[a:]
+            np.maximum(square, 0., out=square)
+            square[np.arange(b - a), np.arange(b - a)] = 0.
+            k, self.W.T[a:b, a:] = unit(square, derivative=True)
+            self.K.T[a:b, a:] = k
+            np.multiply(h[0], k, out=square)
+        _map_row_blocks(work, *KV.shape, block=ON_POINTS_BLOCK)
+        if self.additive:
+            self.parts = [_GaussianOfOneInput(p, q) for p, q in zip(self.polynomials, h[D + 2:2 * D + 2])]
+            B = np.asfortranarray(np.column_stack([part.factor() for part in self.parts]))
+            blas.dsyrk(h[D + 1] / D, B, beta=1., c=KV, lower=1, overwrite_c=1)
+        KV[np.diag_indices(len(KV))] += V
+        L = lower_factor(KV)
+        self.hyperparameters = np.array(hyperparameters)
+        return L
+
+    def evaluated_at(self, hyperparameters):
+        """Whether the last :py:meth:`factor` was at these hyperparameters."""
+        return np.array_equal(self.hyperparameters, hyperparameters)
+
+    def contraction(self, hyperparameters, G):
+        """``kernel.contraction`` at the hyperparameters of the last :py:meth:`factor`; reads the upper triangle of ``G``."""
+        h, D, W = np.asarray(hyperparameters, dtype=float), self.x.shape[1], self.W
+        out, z = np.zeros(len(h)), self.x / h[1:D + 1]
+
+        def work(a, b):
+            W.T[a:b, a:] *= G[a:b, a:]
+            k = self.K.T[a:b, a:]
+            k *= G[a:b, a:]
+            corner = k[:, :b - a]
+            return 2. * (np.triu(corner, 1).sum() + k[:, b - a:].sum()) + np.trace(corner)
+        out[0] = sum(_map_row_blocks(work, *W.shape, block=ON_POINTS_BLOCK))
+        Wz = blas.dsymm(1., W, np.asfortranarray(np.column_stack([z, np.ones(len(z))])), lower=1)
+        out[1:D + 1] = 2. * h[0] / h[1:D + 1] * (np.einsum('ij,i->j', z * z, Wz[:, D]) -
+                                                np.einsum('ij,ij->j', z, Wz[:, :D]))
+        self.hyperparameters = None         # W and K are used up
+        if self.additive:
+            GT, a = blas.dsymm(1., G.T, np.asfortranarray(np.column_stack([part.T for part in self.parts])), lower=1), 0
+            for i, part in enumerate(self.parts):
+                value, slope = part.contraction(dense_product(part.T.T, GT[:, a:a + part.r]))
+                a += part.r
+                out[D + 1] += value / D
+                out[D + 2 + i] = h[D + 1] / D * slope
+        return out
 
 
 # what GP(kernel_function=name) makes of a name

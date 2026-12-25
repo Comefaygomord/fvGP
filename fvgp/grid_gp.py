@@ -35,6 +35,8 @@ from scipy.optimize import minimize
 from scipy.special import k1
 from threadpoolctl import threadpool_limits
 
+from . import quasi_newton
+
 # Neighbors of a node in Q (and, with a minus sign, the other half): (steps in x, steps in y).
 _OFFSETS = ((0, 0), (1, 0), (0, 1), (1, 1), (1, -1), (2, 0), (0, 2))
 _LEAF = 10                      # pieces of at most _LEAF x _LEAF nodes are not cut further
@@ -654,9 +656,9 @@ class GridGP:
         results = [minimize(objective, t, jac=True, method="L-BFGS-B", bounds=bounds,
                             options={"maxiter": max_iter, "ftol": 1e-7, "gtol": 1e-6}) for t in starts]
         t = min(results, key=lambda r: r.fun).x
-        curvature = self._curvature(lambda t: evaluate(t, levels[0])[1], t, bounds)
+        curvature = quasi_newton.curvature(lambda t: evaluate(t, levels[0])[1], t, bounds)
         for nodes in levels:
-            t, curvature = self._climb(lambda t, nodes=nodes: evaluate(t, nodes), t, curvature, bounds, max_iter)
+            t, _, curvature = quasi_newton.climb(lambda t, nodes=nodes: evaluate(t, nodes), t, curvature, bounds, max_iter)
             logger.debug("GridGP training, {} x {} nodes: hyperparameters {}", nodes, nodes, np.exp(t))
         for nodes in levels[:-1]: del self._sums[nodes]
         self.set_hyperparameters(np.exp(t))
@@ -666,42 +668,6 @@ class GridGP:
             warnings.warn(f"The grid of {self.nodes} nodes per axis misses detail of size {error:.2g}, more than "
                           f"the noise ({noise:.2g}). More `nodes` would use the data better.", stacklevel=2)
         return self.get_hyperparameters()
-
-    @staticmethod
-    def _curvature(slope, t, bounds, step=1e-3):
-        """Minus the Hessian at t, from differences of the gradient, made positive definite."""
-        rows = []
-        for i in range(len(t)):
-            e = np.zeros(len(t))
-            e[i] = step if t[i] + step <= bounds[i, 1] else -step
-            rows.append(-(slope(t + e) - slope(t)) / e[i])
-        values, vectors = np.linalg.eigh((np.array(rows) + np.array(rows).T) / 2)
-        values = np.maximum(np.abs(values), 1e-6 * np.abs(values).max() + 1e-12)
-        return (vectors * values) @ vectors.T
-
-    @staticmethod
-    def _climb(evaluate, t, curvature, bounds, max_iter, gain=0.01):
-        """Projected quasi-Newton ascent (BFGS), until the next step promises less than ``gain`` in log-likelihood."""
-        value, slope = evaluate(t)
-        H = curvature.copy()
-        for _ in range(max_iter):
-            free = ~(((t <= bounds[:, 0]) & (slope < 0)) | ((t >= bounds[:, 1]) & (slope > 0)))
-            step = np.zeros(len(t))
-            if free.any(): step[free] = np.linalg.solve(H[np.ix_(free, free)], slope[free])
-            if 0.5 * slope @ step < gain: break
-            step *= min(1.0, 1.0 / np.abs(step).max())
-            for _ in range(10):
-                new = np.clip(t + step, *bounds.T)
-                new_value, new_slope = evaluate(new)
-                if new_value >= value: break
-                step = step / 4
-            else: break
-            s, d = new - t, slope - new_slope
-            if s @ d > 1e-10 * np.linalg.norm(s) * np.linalg.norm(d):
-                Hs = H @ s
-                H = H + np.outer(d, d) / (s @ d) - np.outer(Hs, Hs) / (s @ Hs)
-            t, value, slope = new, new_value, new_slope
-        return t, H
 
     def grid_error(self, hyperparameters=None):
         """

@@ -138,3 +138,18 @@ def test_on_the_gpu():
         assert np.allclose(gpu.marginal_likelihood.neg_log_likelihood_gradient(trial),
                            cpu.marginal_likelihood.neg_log_likelihood_gradient(trial), rtol=1e-3, atol=1e-2)
         assert np.allclose(gpu.posterior_mean(x[:9])["m(x)"], cpu.posterior_mean(x[:9])["m(x)"], atol=1e-5)
+
+
+def test_the_kernel_on_fixed_points_is_the_kernel():
+    x, y, _ = _table(90)
+    x[1], x[3] = x[0], x[2] + 1e-9
+    kernel, V = TabularKernel().for_data(x), np.full(90, 0.1)
+    A = np.random.default_rng(0).standard_normal((90, 90))
+    G, points = A + A.T, kernel.on_points(x)
+    for seed in range(2):               # its memory is used again
+        h = np.append(_hyperparameters(kernel, x, y, seed), 0.1)
+        L = np.tril(points.factor(h, V))
+        assert np.allclose(L @ L.T, kernel(x, x, h) + np.diag(V), atol=1e-9)
+        assert points.evaluated_at(h)
+        assert np.allclose(points.contraction(h, np.triu(G)), kernel.contraction(x, h, G), rtol=1e-7, atol=1e-7)
+        assert not points.evaluated_at(h)

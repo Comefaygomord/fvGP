@@ -49,7 +49,25 @@ def test_polynomials_reproduce_the_gaussian_kernel(q):
     exact = np.exp(-square / (2. * q ** 2))
     B = part.factor()
     assert np.abs(B @ B.T - exact).max() < 1e-12
-    assert np.abs(part.T @ part.coefficients_dq() @ part.T.T - exact * square / q ** 3).max() * q < 1e-12
+    G = np.random.default_rng(0).standard_normal((300, 300)) / 300.
+    value, slope = part.contraction(part.T.T @ G @ part.T)
+    assert np.isclose(value, np.sum(G * exact), atol=1e-11)
+    assert np.isclose(slope * q, np.sum(G * exact * square) / q ** 2, atol=1e-11)
+
+
+@pytest.mark.parametrize("name", ["matern52", "rbf", "additive"])
+def test_the_kernel_on_fixed_points_is_the_kernel(name):
+    kernel = NAMED[name]()
+    rng, V = np.random.default_rng(1), np.full(300, .1)
+    A = rng.standard_normal((300, 300))
+    G, points = A + A.T, kernel.on_points(x)
+    for scale in (1., .5, 2.):          # its memory is used again
+        h = np.append(scale * kernel.default_hyperparameters(x, y), .1)
+        L = np.tril(points.factor(h, V))
+        assert np.allclose(L @ L.T, kernel(x, x, h) + np.diag(V), atol=1e-10)
+        assert points.evaluated_at(h)
+        assert np.allclose(points.contraction(h, np.triu(G)), kernel.contraction(x, h, G), rtol=1e-8, atol=1e-8)
+        assert not points.evaluated_at(h)
 
 
 def test_a_constant_input_is_no_problem():
