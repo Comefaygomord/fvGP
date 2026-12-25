@@ -20,6 +20,27 @@ One draw each. VecchiaGP trains several times faster, but in 5 and more dimensio
 
 The memory rule counts 6 matrices of n x n: what training takes at its peak (dev/sle_crossover.md).
 
+## With a CUDA GPU: the dense GP from 2000 to 20 000 points (`"gp_gpu"`)
+
+From dev/gpu_mixed_precision.md, on a Tesla T4: the default training takes 9 to 17 s at 10 000 points and 44 to 79 s at
+20 000. Hence at most 20 000 points. The lower limit of 2000 points is a judgment: below, a few seconds are at stake.
+
+`choose_model` on such a machine, 5 dimensions, 10 % noise, one draw, noise learned:
+
+| n | chosen | training | error | taken from the card afterwards |
+|---|---|---|---|---|
+| 1000 | gp | 1.7 s | 0.0356 | |
+| 10000 | gp_gpu | 13.8 s | 0.0176 | 1.5 GB |
+| 20000 | gp_gpu | 45.1 s | 0.0140 | 5.4 GB |
+| 21000 | vecchia52 | 19.1 s (4 CPU cores) | 0.0233 | |
+
+The last column includes the memory that torch keeps reserved: up to 15 bytes per entry of K, so the rule asks for 14
+free ones (matrices alone need less, see that file). The computer needed at most 4 bytes per entry; the rule asks for
+24, because K itself, or a fallback to float64, takes more there. That number is an estimate.
+
+`_free_gpu_memory` looks for the CUDA driver first. Without one this takes less than a millisecond, and torch is not
+loaded; with one, the answer took 1.8 s.
+
 ## Two dimensions: GridGP from 300 000 points
 
 | Problem | n | VecchiaGP, nu = 3/2 | nu = 5/2 | GridGP |
@@ -80,9 +101,27 @@ Five problems that were not looked at before, 6000 points, one draw (seed 7), wi
 
 So the comparison finds the large differences and may miss one of a few percent.
 
+## Up to 5000 points: the default kernel or "tabular"
+
+The kernel is described and measured in dev/tabular.md. Mean over two draws of each problem, 1 thread; RMSE and CRPS are
+geometric means, relative to the standard deviation of y and with its noise.
+
+| Problems | choice | RMSE | CRPS | negative log density | coverage of 95 % |
+|---|---|---|---|---|---|
+| 10 real tables, 1000 points | always "gp" | 0.275 | 0.122 | 0.246 | 94.1 % |
+| | always "tabular" | 0.269 | 0.116 | -0.064 | 93.5 % |
+| | compared | 0.271 | 0.117 | -0.058 | 93.8 % |
+| 8 problems of `benchmarks/`, 500 points | always "gp" | 0.177 | 0.094 | -0.351 | 94.8 % |
+| | always "tabular" | 0.168 | 0.090 | -0.384 | 94.4 % |
+| | compared | 0.170 | 0.091 | -0.387 | 94.6 % |
+
+The comparison took "gp" 24 times of 36 and lasted 17 s for 1000 points and 3 to 33 inputs. "gp" is the first of the two, so that a
+tie goes to the kernel with a quarter of the hyperparameters. Always taking "tabular" would have been slightly more accurate here.
+
 ## Limits
 
-- Up to 5000 points there is one candidate, the dense GP with nu = 3/2, until a smoother or a rougher one is registered.
+- Up to 5000 points there is no smoother candidate than nu = 3/2.
 - The comparison sees at most 1000 training points. A model that only becomes better with more data is missed.
 - The left-out points are drawn at random from the data: they say how well the model predicts where the data are.
-- No GPU: the limit of 5000 points holds for a CPU.
+- One CUDA GPU was measured, a Tesla T4. Apple GPUs are not used: they have no float64.
+- With a GPU, a kernel registered for `problem.dense` still runs on the CPU, and only up to 5000 points.

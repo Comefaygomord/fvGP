@@ -16,6 +16,16 @@ gp = GP(x_data, y_data, kernel_function="additive")     # or "matern52", "rbf"
     :members: StationaryKernel, AdditiveKernel
 ```
 
+## Tables of real data
+
+`GP(x, y, kernel_function="tabular")`.
+
+```{eval-rst}
+.. automodule:: fvgp.tabular
+    :members:
+    :special-members: __call__
+```
+
 ## Sparse landmark embedding (SLE)
 
 ```{eval-rst}

@@ -34,6 +34,15 @@ Changes
   hyperparameters change**, most with ``n_restarts=1`` and with outputs that are not scaled to variance 1.
   Measurements: ``dev/training_stop.md``.
 
+* **Tables of real data: ``GP(x, y, kernel_function="tabular")``.** Skewed columns, repeated values and steps are where
+  boosted trees used to be more accurate. The new kernel sees every input twice, as it is and as its rank among the
+  data, and adds a rough Matern kernel (nu = 1/2) to the smooth one. On real tables of 500 to 5000 points its errors are
+  smaller on average than those of CatBoost and LightGBM, and its error bars better. ``choose_gp`` compares it with
+  the default kernel up to 5000 points; ``GP`` itself keeps its default. Measurements and limits: ``dev/tabular.md``.
+
+* A kernel object with a method ``contraction(x, hyperparameters, G)``, which returns ``sum_ij G_ij dK_ij/dh`` for all
+  ``h``, trains with its own exact gradient and without storing any derivative matrix.
+
 * **A benchmark, ``benchmarks/``.** One command compares versions of fvGP and gpCAM with each other and with
   scikit-learn, GPyTorch, BoTorch, GPBoost and Optuna over dimensions and sizes, for regression,
   optimization and mapping. See ``benchmarks/README.md``.
@@ -71,10 +80,12 @@ Changes
   smoothness 1, whose precision matrix on a grid is sparse. The data are read once; every likelihood with its
   exact gradient then costs the same for any number of points. One million points train in 21 s on 4 cores,
   with 1.4 GB of memory (dev/million_points_2d.md). New dependency: ``threadpoolctl``.
-* **The model is chosen automatically: ``fvgp.choose_gp(x, y)``**, or by hand with ``model="gp"``, ``"additive"``,
-  ``"vecchia"``, ``"vecchia52"``, ``"inducing"``, ``"grid"`` or ``"sle"``. Rules on the number of points, dimensions and outputs and the free memory
-  come first: the dense ``GP`` up to 5000 points, ``VecchiaGP`` above, ``GridGP`` from 300 000 points in 2-D. If several
-  candidates are left (``VecchiaGP`` with nu = 3/2 or 5/2), they are compared by the predictive density of held-out
+* **The model is chosen automatically: ``fvgp.choose_gp(x, y)``**, or by hand with ``model="gp"``, ``"gp_gpu"``,
+  ``"additive"``, ``"tabular"``, ``"vecchia"``, ``"vecchia52"``, ``"inducing"``, ``"grid"`` or ``"sle"``. Rules on the
+  number of points, dimensions and outputs and the free memory come first: the dense ``GP`` up to 5000 points,
+  ``VecchiaGP`` or ``InducingGP`` above, ``GridGP`` from 300 000 points in 2-D.
+  With a CUDA GPU the dense ``GP`` runs there from 2000 to 20 000 points, if the memory is enough. If several
+  candidates are left (different kernels for example), they are compared by the predictive density of held-out
   data. ``fvgp.choose_model`` returns the choice with its reason and scores, ``fvgp.register_model`` adds a model.
   ``GP`` itself never becomes another class; its warning about the SLE kernel now names ``choose_gp``. Measurements
   in dev/model_choice.md.

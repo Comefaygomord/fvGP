@@ -19,7 +19,8 @@ choice.model.name, choice.reason, choice.scores
 
 | Data | Models | Names |
 |---|---|---|
-| 30 to 5 000 points, one output | Dense [GP](GP.md) with the [additive kernel](kernels.md) or with Matérn ν = 3/2; compared on the data | `"additive"`, `"gp"` |
+| Up to 5 000 points, one output | Dense [GP](GP.md): the [additive kernel](kernels.md) for smooth functions and many inputs (from 30 points on), Matérn ν = 3/2, or the [tabular kernel](kernels.md) for tables of real data: skewed or repeated inputs, steps in the output; compared on the data | `"additive"`, `"gp"`, `"tabular"` |
+| 2 000 to 20 000 points, one output, with a CUDA GPU (pytorch or cupy installed) that has room for them | The GP with Matérn ν = 3/2 on the GPU, compared with the models for this number of points that run on the CPU: additive and tabular kernel up to 5 000 points, InducingGP above | `"gp_gpu"`, `"additive"`, `"tabular"`, `"inducing"` |
 | More than 5 000 points (or too many for the free memory), one output | [VecchiaGP](VecchiaGP.md): Matérn ν = 3/2 or 5/2, nearest neighbors; [InducingGP](InducingGP.md) for smooth functions; compared on the data | `"vecchia52"`, `"vecchia"`, `"inducing"` |
 | 2 dimensions, 300 000 points or more, one output | [GridGP](GridGP.md): Matérn ν = 1 on a grid | `"grid"` |
 | Fewer than 30 points, several outputs, inputs that are not vectors | GP | `"gp"` |
@@ -45,11 +46,13 @@ register_model(Model("mine", GP, suits=lambda problem: problem.simple and proble
                      kwargs={"kernel_function": "..."}))
 ```
 
-`suits` sees the number of points `n`, of dimensions `D` and of `outputs`, and the free `memory`. From then on `choose_gp` compares it with the other candidates. Any class works that learns its noise and has `train`, `posterior_mean` and `posterior_covariance` with the results of `GP`.
+`suits` sees the number of points `n`, of dimensions `D` and of `outputs`, the free `memory`, and `gpu_memory`, that of a CUDA GPU or 0. From then on `choose_gp` compares it with the other candidates. Any class works that learns its noise and has `train`, `posterior_mean` and `posterior_covariance` with the results of `GP`.
 
 ## Does it choose well?
 
-8 000 points, noise 10 %, error (RMSE) of the two candidates on 11 problems of `benchmarks/`, two draws each, are in `dev/model_choice.md`, with the measurements behind the limits of 5 000 and 300 000 points.
+Up to 5 000 points: on 10 real tables with 1 000 points, two draws each, the error (RMSE) relative to the standard deviation of y was 0.275 with `"gp"`, 0.269 with `"tabular"` and 0.271 with the one chosen; CatBoost, a library of boosted trees, had 0.308.
+
+Above: 8 000 points, noise 10 %, error (RMSE) of the two candidates on 11 problems of `benchmarks/`, two draws each, are in `dev/model_choice.md`, with the measurements behind the limits of 5 000, 20 000 (on a GPU) and 300 000 points.
 
 ## When to use VecchiaGP
 

@@ -16,6 +16,7 @@ from .gp_posterior import GPposterior
 from .gp_kv import GPkv, sequential_linalg_state
 from .kernels import CoregionalizationKernel, COREGIONALIZATION_MAX_OUTPUTS
 from . import sle, smooth_kernels
+from .tabular import TabularKernel
 import importlib
 warnings.simplefilter("once", UserWarning)
 
@@ -127,7 +128,7 @@ class GP:
         architecture.
     kernel_function : Callable or str, optional
         ``"auto"`` (the default, same as None), ``"matern"``, ``"matern52"``, ``"rbf"``, ``"additive"``,
-        ``"sle"``, or a callable.
+        ``"tabular"``, ``"sle"``, or a callable.
         ``"auto"`` is the kernel described below, except for more than 15000 points in up to 3
         dimensions, where training the dense GP is slow and needs more than 10 GB of memory: then it
         is ``"sle"``, with a warning.
@@ -145,6 +146,10 @@ class GP:
         accurate of all kernels here in most tests with smooth functions or many inputs. It has 2 D + 2
         hyperparameters, ``[variance, D length scales, variance of the sum, D length scales]``. The other two have
         the hyperparameters of the default kernel, with two derivatives or all of them.
+        ``"tabular"`` is :py:class:`fvgp.tabular.TabularKernel`, for tables of real data: columns of different
+        kinds, skewed or with repeated values, and outputs with steps. On 18 real tables it was more accurate than
+        the Matern kernel and than boosted trees on average (dev/tabular.md). It is dense, and has ``4 D + 2``
+        hyperparameters, trained by default from one start, in at most 60 iterations.
         A callable is a symmetric positive definite covariance function (a kernel)
         that calculates the covariance between
         data points. It is a function of the form k(x1,x2,hyperparameters, [args]).
@@ -719,7 +724,7 @@ class GP:
                                                           np.ndarray), "wrong init_hyperparameters"
         assert isinstance(compute_device, str), "wrong format in compute_device"
         assert callable(kernel_function) or kernel_function in (
-            None, "auto", "matern", "sle", *smooth_kernels.NAMED), \
+            None, "auto", "matern", "sle", "tabular", *smooth_kernels.NAMED), \
             "wrong format in kernel_function"
         assert callable(kernel_function_grad) or kernel_function_grad is None, "wrong format in kernel_function_grad"
         assert callable(noise_function) or noise_function is None, "wrong format in noise_function"
@@ -817,7 +822,9 @@ class GP:
             raise Exception("'init_hyperparameters' not provided and could not be calculated. Please provide them ")
         # Nothing about the hyperparameters or the noise was specified: learn the noise as one more hyperparameter
         if own_hyperparameters and noise_index == len(hyperparameters) and kernel_function_grad is None:
-            hyperparameters = np.append(hyperparameters, default_noise_variance(self.data.y_data))
+            noise_start = default_noise_variance(self.data.y_data) if not isinstance(kernel_function, TabularKernel) \
+                else 0.1 * float(np.var(self.data.y_data)) or 1.0
+            hyperparameters = np.append(hyperparameters, noise_start)
 
         if compute_device == 'gpu':
             # A blanket check only: whether a *specific* engine request can be honored is
@@ -894,8 +901,15 @@ class GP:
         if callable(kernel): return kernel, hyperparameters, linalg_mode
         product = multi_task_mode != "independent" and np.ndim(y) == 2 and np.shape(y)[1] > 1
         euclidean = isinstance(x, np.ndarray)
-        if kernel == "matern" and gp2Scale:
-            raise ValueError("kernel_function='matern' is dense and cannot be used with gp2Scale=True.")
+        if kernel in ("matern", "tabular") and gp2Scale:
+            raise ValueError(f"kernel_function={kernel!r} is dense and cannot be used with gp2Scale=True.")
+        if kernel == "tabular":
+            if product or not euclidean:
+                raise ValueError("kernel_function='tabular' needs an array of inputs and a single-task or "
+                                 "'independent' multi-task GP.")
+            kernel = TabularKernel()
+            if hyperparameters is None: hyperparameters = kernel.default_hyperparameters(x, y)
+            return kernel, hyperparameters, linalg_mode
         if kernel == "sle" and (product or not euclidean):
             raise ValueError("kernel_function='sle' needs an array of inputs and a single-task or 'independent' "
                              "multi-task GP. For other inputs pass fvgp.sle.SLEKernel(distance=...).")
@@ -1163,7 +1177,8 @@ class GP:
     def _default_kernel_size(self, kernel):
         """The number of hyperparameters of a kernel whose layout fvGP knows, else None."""
         if kernel is None: return self.index_set_dim + 1
-        if isinstance(kernel, (CoregionalizationKernel, sle.SLEKernel, smooth_kernels.StationaryKernel)):
+        if isinstance(kernel, (CoregionalizationKernel, sle.SLEKernel, TabularKernel,
+                               smooth_kernels.StationaryKernel)):
             return kernel.n_hyperparameters(self.input_set_dim)
         return None
 
@@ -1176,6 +1191,8 @@ class GP:
         if isinstance(kernel, sle.SLEKernel) and \
                 len(hyperparameters) == kernel.n_hyperparameters(self.input_set_dim):
             return kernel.hyperparameter_bounds(self.x_data, self.y_data, sle.PER_ROW)
+        if isinstance(kernel, TabularKernel) and len(hyperparameters) == kernel.n_hyperparameters(self.input_set_dim):
+            return kernel.hyperparameter_bounds(self.x_data, self.y_data)
         if len(hyperparameters) != self.index_set_dim + 1:
             raise Exception("Please provide custom hyperparameter_bounds when kernel, mean or noise"
                             " functions are customized")
@@ -1209,7 +1226,7 @@ class GP:
               method=None,
               pop_size=20,
               tolerance=0.0001,
-              max_iter=10000,
+              max_iter=None,
               mcmc_prior=None,
               mcmc_prop_distrs="normal",
               mcmc_args={},
@@ -1217,7 +1234,7 @@ class GP:
               mcmc_break_condition="default",
               mcmc_seed=None,
               mcmc_log_scale="auto",
-              n_restarts=5,
+              n_restarts=None,
               restart_on_subset=True,
               bo_args=None,
               local_optimizer="L-BFGS-B",
@@ -1289,7 +1306,8 @@ class GP:
             For ``method='local'``: the number of starting points. The first is
             ``init_hyperparameters`` (or the current hyperparameters); the others are drawn at
             random within the bounds -- log-uniformly where the bounds are positive and span at
-            least a decade, uniformly elsewhere -- and the best result is kept. Default 5. A
+            least a decade, uniformly elsewhere -- and the best result is kept. The default is 5, and 1 for the
+            tabular kernel, whose start is drawn from the data. A
             single local run regularly stops on a poor plateau: on an 11-hyperparameter GP, 17
             of 20 runs from uniform random starts did, with test errors 6-10 times too large.
             ``n_restarts=1`` runs once from the starting point.
@@ -1308,7 +1326,9 @@ class GP:
             of the gradient exceeds ``100 * tolerance``, because the first criterion alone (one iteration
             improves the objective by less than the fraction ``tolerance``) often stops short of the optimum.
         max_iter : int, optional
-            Maximum number of iterations for global and local optimizers. Default = 10000.
+            Maximum number of iterations for global and local optimizers. The default is 10000. With the
+            tabular kernel and ``method='local'`` it is 60, and from 3000 points on 60 on a quarter of the data and
+            15 on all.
             For ``method='mcmc'`` it is the maximum length of the chain, reached exactly with
             ``mcmc_break_condition=None``.
             For ``method='bo'`` this is instead a *cap* on the number of objective-function
@@ -1477,6 +1497,12 @@ class GP:
         # whose stochastic log-determinant needs a method that tolerates noise.
         if method is None:
             method = "mcmc" if self.gp2Scale else "local"
+        # The tabular kernel has a start drawn from the data, from which one run in logarithmic coordinates did
+        # better than five with starts drawn from the bounds (dev/tabular.md).
+        tabular = isinstance(self._kernel, TabularKernel)
+        if n_restarts is None: n_restarts = 1 if tabular else 5
+        own_max_iter = max_iter is None
+        if own_max_iter: max_iter = TabularKernel.MAX_ITER if tabular and method == "local" else 10000
 
         #gp2Scale checks
         # This must stay ahead of the method checks below: gp2Scale already owns the Dask
@@ -1591,10 +1617,10 @@ class GP:
         incumbent = self.hyperparameters.copy() if guarded else None
         ll_incumbent = self.log_likelihood() if guarded else None
 
-        on_subset = (method == "local" and restart_on_subset and n_restarts > 1 and not asynchronous and
+        on_subset = (method == "local" and restart_on_subset and (n_restarts > 1 or tabular) and not asynchronous and
                      not user_provided_obj and local_optimizer == "L-BFGS-B" and not constraints and
-                     not self._kronecker and len(self.x_data) >= _SUBSET_MIN_POINTS)
-        local_log_scale = False
+                     not self._kronecker and len(self.x_data) >= (TabularKernel.SUBSET_MIN_POINTS if tabular else _SUBSET_MIN_POINTS))
+        local_log_scale = "auto" if tabular and local_optimizer == "L-BFGS-B" and not constraints else False
 
         if not asynchronous:
           # these ask for the gradient where they just asked for the likelihood
@@ -1608,6 +1634,7 @@ class GP:
                   if start is not None:
                       init_hyperparameters, n_restarts = start, 1
                       local_log_scale = "auto"
+                      if tabular and own_max_iter: max_iter = TabularKernel.MAX_ITER_AFTER_SUBSET
               hyperparameters = self.trainer.train(
                   objective_function=objective_function,
                   objective_function_gradient=objective_function_gradient,
