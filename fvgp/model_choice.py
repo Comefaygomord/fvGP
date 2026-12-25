@@ -127,8 +127,9 @@ def register_model(model):
     MODELS[model.name] = model
 
 
-# first, because on average it predicts better, by far for few points and many inputs, where a comparison says little
-register_model(Model("additive", GP, lambda p: p.simple and p.dense, {"kernel_function": "additive"}))
+# first, because on average it has the smaller errors; but from very few points it is too sure of itself
+register_model(Model("additive", GP, lambda p: p.simple and p.dense and p.n >= COMPARE_MIN_POINTS,
+                     {"kernel_function": "additive"}))
 register_model(Model("gp", GP, lambda p: not p.simple or p.dense))
 # nu = 5/2 first: where it is the worse one, its errors are up to 5% larger, against up to 24% the other way round
 register_model(Model("vecchia52", VecchiaGP, lambda p: p.simple and not p.dense, {"nu": 2.5}))
@@ -235,8 +236,8 @@ def choose_gp(x_data, y_data, noise_variances=None, model="auto", **kwargs):
         As for :py:class:`fvgp.GP`.
     model : str, optional
         "auto" (default): :py:func:`choose_model` picks. By hand: "gp", the dense :py:class:`fvgp.GP`; "additive", the
-        same with the kernel for smooth functions and many inputs; "inducing", :py:class:`fvgp.InducingGP`; "vecchia" and
-        "vecchia52", :py:class:`fvgp.VecchiaGP` with a Matern kernel of smoothness 3/2 or 5/2; "grid",
+        same with the kernel for smooth functions and many inputs; "inducing", :py:class:`fvgp.InducingGP`; "vecchia"
+        and "vecchia52", :py:class:`fvgp.VecchiaGP` with a Matern kernel of smoothness 3/2 or 5/2; "grid",
         :py:class:`fvgp.GridGP`; "sle", a GP with the sparse SLE kernel; or any other name in
         ``fvgp.model_choice.MODELS``.
     kwargs

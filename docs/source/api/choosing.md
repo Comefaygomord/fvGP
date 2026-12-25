@@ -19,10 +19,10 @@ choice.model.name, choice.reason, choice.scores
 
 | Data | Models | Names |
 |---|---|---|
-| Up to 5 000 points, one output | Dense [GP](GP.md) with the [additive kernel](kernels.md) or with Matérn ν = 3/2; compared on the data | `"additive"`, `"gp"` |
+| 30 to 5 000 points, one output | Dense [GP](GP.md) with the [additive kernel](kernels.md) or with Matérn ν = 3/2; compared on the data | `"additive"`, `"gp"` |
 | More than 5 000 points (or too many for the free memory), one output | [VecchiaGP](VecchiaGP.md): Matérn ν = 3/2 or 5/2, nearest neighbors; [InducingGP](InducingGP.md) for smooth functions; compared on the data | `"vecchia52"`, `"vecchia"`, `"inducing"` |
 | 2 dimensions, 300 000 points or more, one output | [GridGP](GridGP.md): Matérn ν = 1 on a grid | `"grid"` |
-| Several outputs, inputs that are not vectors | GP | `"gp"` |
+| Fewer than 30 points, several outputs, inputs that are not vectors | GP | `"gp"` |
 | Large data on a distance of your own | GP with the sparse SLE kernel | by hand: `kernel_function=SLEKernel(distance=...)` |
 | A cluster of computers, compactly supported kernels | GP with `gp2Scale=True` | `GP` |
 

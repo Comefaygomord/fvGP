@@ -172,7 +172,8 @@ class StationaryKernel:
             return np.einsum('ij,ij->', k, G[a:b])
         out[0] = sum(_map_row_blocks(work, *W.shape))
         Wz = dense_product(W, np.column_stack([z, np.ones(len(z))]))
-        out[1:D + 1] = 2. * h[0] / h[1:D + 1] * (np.einsum('ij,i->j', z * z, Wz[:, D]) - np.einsum('ij,ij->j', z, Wz[:, :D]))
+        out[1:D + 1] = 2. * h[0] / h[1:D + 1] * (np.einsum('ij,i->j', z * z, Wz[:, D]) -
+                                                np.einsum('ij,ij->j', z, Wz[:, :D]))
         return out
 
     def default_hyperparameters(self, x, y):

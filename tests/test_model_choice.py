@@ -45,7 +45,7 @@ def test_rules():
     big = 1e15
     def names(n, D, outputs=1, memory=big):
         return [m.name for m in MODELS.values() if m.suits(Problem(n, D, outputs, memory))]
-    assert names(100, 3) == names(5000, 3) == ["additive", "gp"]
+    assert names(100, 3) == names(5000, 3) == ["additive", "gp"] and names(29, 3) == ["gp"]
     assert names(5001, 3) == names(10 ** 7, 1) == ["vecchia52", "vecchia", "inducing"]
     assert names(4000, 3, memory=1e8) == ["vecchia52", "vecchia", "inducing"]                 # no room for the matrix
     assert names(10 ** 6, 3, outputs=2) == names(10 ** 6, 0) == ["gp"]            # several outputs, or not vectors

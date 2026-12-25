@@ -25,7 +25,7 @@ Changes
 * **Many points of a smooth function: ``fvgp.InducingGP``.** A separate class with the variational bound of Titsias for the
   part of all inputs and exact functions of one input. On smooth functions, 20 000 points in 6 to 20 dimensions
   train in half a minute or less. For functions with fine detail, ``VecchiaGP`` stays the better model.
-* ``choose_gp`` considers both. **Up to 5000 points it now takes the additive kernel** unless the default kernel predicts
+* ``choose_gp`` considers both. **From 30 to 5000 points it now takes the additive kernel** unless the default kernel predicts
   held-out points better.
 
 * **Local training no longer stops short of the optimum.** ``train(method="local")``, the default, ended a run

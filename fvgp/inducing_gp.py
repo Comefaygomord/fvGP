@@ -2,7 +2,8 @@
 
 The model is the sum of a function of all inputs and one function per input,
 
-    f(x) = g(x) + sum_i f_i(x_i),    k(x, x') = s exp(-|(x - x') / l|^2 / 2) + a / D sum_i exp(-((x_i - x'_i) / q_i)^2 / 2),
+    f(x) = g(x) + sum_i f_i(x_i),
+    k(x, x') = s exp(-|(x - x') / l|^2 / 2) + a / D sum_i exp(-((x_i - x'_i) / q_i)^2 / 2),
 
 all with Gaussian kernels. Smooth functions hold little information per volume, so far fewer numbers than data points
 describe them, and the work per data point can be fixed.
@@ -111,8 +112,8 @@ class InducingGP(VecchiaGP):
     """
     Gaussian process regression for many points of a smooth function, on an ordinary computer.
 
-    The kernel is a Gaussian kernel of all inputs plus one Gaussian kernel per input; the prior mean is a constant. The first
-    part is described by its values at ``inducing_points`` positions (see the module), the others exactly. The time per
+    The kernel is a Gaussian kernel of all inputs plus one Gaussian kernel per input; the prior mean is a constant.
+    The first part is described by its values at ``inducing_points`` positions (see the module), the others exactly. The time per
     training step grows linearly with the number of points.
 
     Made for smooth functions of 2 to some tens of inputs with thousands to hundreds of thousands of points. For rough
@@ -215,7 +216,8 @@ class InducingGP(VecchiaGP):
             wT = w[part, None] * T
             return wT.T @ T, y[part] @ wT
         TT, Ty = (sum(terms) for terms in zip(*_map(work, _slices(0, len(x), _ROWS))))
-        return SimpleNamespace(mean=self._mean(), x=x, y=y, w=w, basis=basis, TT=TT, Ty=Ty, yy=float(y @ (w * y)), w_sum=float(w.sum()),
+        return SimpleNamespace(mean=self._mean(), x=x, y=y, w=w, basis=basis, TT=TT, Ty=Ty,
+                               yy=float(y @ (w * y)), w_sum=float(w.sum()),
                                log_w=float(np.log(w).sum()))
 
     def _evaluate(self, hps, sums, Z, gradient=False, state=False):
@@ -318,7 +320,8 @@ class InducingGP(VecchiaGP):
     def _inducing(self):
         """The inducing points in use: chosen for the present data at first use, or by ``train``."""
         if self._Z is None:
-            self._Z = self._choose_inducing(self.hyperparameters, self._order, min(self.inducing_points, len(self._order)))
+            m = min(self.inducing_points, len(self._order))
+            self._Z = self._choose_inducing(self.hyperparameters, self._order, m)
         return self._Z
 
     def log_likelihood(self, hyperparameters=None):
