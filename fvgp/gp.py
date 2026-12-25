@@ -8,6 +8,7 @@ from scipy.stats import norm
 from .distributed_solver import DISTRIBUTED_MODE
 from .gp_prior import GPprior
 from .gp_data import GPdata
+from .gp_dense import PAIRS_MAX_POINTS
 from .gp_marginal_likelihood import GPMarginalLikelihood
 from .gp_likelihood import GPlikelihood, default_noise_variance
 from .gp_training import GPtraining
@@ -559,6 +560,10 @@ class GP:
         - "GPU_device" : str; e.g. "cuda:1". The dense linear algebra needs double precision, which
           "mps" lacks: it then runs on the CPU
         - "GPU_device_index" : int — explicit CUDA device index
+        - "GPU_precision" : "mixed"/"double"; default = "mixed". For ``linalg_mode="Chol"``, the default, and
+          at least 500 points: "mixed" factors K + V in float32, several times faster and with a quarter of the
+          memory, and corrects the results in float64; where that is not accurate enough, float64 takes over by
+          itself. "double" does everything in float64. See :py:mod:`fvgp.gp_mixed`
 
         Kronecker mode (``multi_task_mode='kronecker'``):
 
@@ -1623,6 +1628,7 @@ class GP:
                   mcmc_log_scale=mcmc_log_scale,
                   n_restarts=n_restarts,
                   local_log_scale=local_log_scale,
+                  objective_error=None if user_provided_obj else self.marginal_likelihood.evaluation_error,
                   bo_args=bo_args,
                   local_optimizer=local_optimizer,
                   global_optimizer=global_optimizer,
@@ -1683,7 +1689,8 @@ class GP:
                           self.y_data[chosen],
                           init_hyperparameters=np.array(init_hyperparameters, dtype=float),
                           noise_variances=None if noise is None else noise[chosen],
-                          compute_device=self.data.compute_device,
+                          # a GPU only starts to pay for more points
+                          compute_device="cpu" if len(chosen) <= PAIRS_MAX_POINTS // 2 else self.data.compute_device,
                           kernel_function=self.prior.kernel_function or "matern",
                           kernel_function_grad=users(self.prior._dk_dh),
                           noise_function=users(self.likelihood.noise_function),

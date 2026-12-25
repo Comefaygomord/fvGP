@@ -47,6 +47,7 @@ class GPtraining:
               mcmc_log_scale="auto",
               n_restarts=5,
               local_log_scale=False,
+              objective_error=None,
               bo_args=None,
               dask_client=None,
               info=False):
@@ -106,6 +107,7 @@ class GPtraining:
                 max_iter=max_iter,
                 constraints=constraints,
                 log_scale=local_log_scale,
+                objective_error=objective_error,
                 info=info)
         ############################
         ####hybrid optimization:####
@@ -682,6 +684,7 @@ class GPtraining:
                        max_iter=120,
                        constraints=(),
                        log_scale=False,
+                       objective_error=None,
                        info=False,
                        callback=None,
                        early_stop=None):
@@ -707,6 +710,10 @@ class GPtraining:
         a hyperparameter, whatever its unit. So ``L-BFGS-B`` stops there when no entry exceeds ``100 *
         tolerance`` (``tolerance`` if a hyperparameter is not on that scale), or when an iteration improves
         the objective by less than the fraction ``1e-5 * tolerance``.
+
+        ``objective_error()``, if given, is the numerical error of the last value of the objective. There
+        the run also ends once an iteration improves the objective by less than ``10`` times that: the line
+        searches after it would compare rounding errors, 20 evaluations each.
         """
         stop = dict(tol=tolerance, options={"maxiter": max_iter})
         logged = resolve_log_scale(log_scale, hyperparameter_bounds)
@@ -749,9 +756,10 @@ class GPtraining:
             # the first start always runs, so there is a result however early the stop
             if k > 0 and early_stop is not None and early_stop(): break
             progress = None
-            if info or callback is not None or early_stop is not None:
+            until_error = objective_error is not None and logged is not None
+            if info or callback is not None or early_stop is not None or until_error:
                 if info: print(f"fvGP local optimization, start {k + 1} of {len(starts)}")
-                _local_state = {"i": 0}
+                _local_state = {"i": 0, "f": np.inf}
 
                 # `info` has to print, not log: fvgp/__init__.py disables the loguru
                 # logger, so logger.debug is invisible unless the user re-enables it.
@@ -768,6 +776,10 @@ class GPtraining:
                         callback(x if logged is None else to_theta(x), float(intermediate_result.fun),
                                  k, _local_state["i"])
                     if early_stop is not None and early_stop(): raise StopIteration
+                    if until_error:
+                        improvement = _local_state["f"] - float(intermediate_result.fun)
+                        _local_state["f"] = float(intermediate_result.fun)
+                        if improvement < 10. * objective_error(): raise StopIteration
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 if logged is None:
@@ -800,7 +812,7 @@ class GPtraining:
                 objective_function, objective_function_gradient, objective_function_hessian, hyperparameter_bounds,
                 np.clip(x, hyperparameter_bounds[:, 0], hyperparameter_bounds[:, 1]), n_restarts=1,
                 tolerance=tolerance, max_iter=max_iter, log_scale="auto", info=info, callback=report,
-                early_stop=early_stop)
+                early_stop=early_stop, objective_error=objective_error)
             if polished[1] < f: x, f = polished
         return x, f
 
