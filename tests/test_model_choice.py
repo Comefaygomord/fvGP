@@ -168,7 +168,7 @@ def test_by_hand():
     assert isinstance(choose_gp(x, y, model="grid", nodes=30), GridGP)
     pytest.importorskip("torch")
     gp = choose_gp(x, y, model="gp_gpu", args={"GPU_engine": "torch", "GPU_device": "cpu"})
-    assert type(gp) is GP and gp.compute_device == "gpu"
+    assert type(gp) is GP and gp.data.compute_device == "gpu"
     assert isinstance(choose_gp(x, y, model="sle").prior.kernel, SLEKernel)
     with pytest.raises(ValueError, match="'auto', 'gp'"): choose_gp(x, y, model="forest")
     with pytest.raises(ValueError, match="name of the choice"): register_model(Model("auto", GP, lambda p: True))
