@@ -27,6 +27,8 @@ Changes
   train in half a minute or less. For functions with fine detail, ``VecchiaGP`` stays the better model.
 * ``choose_gp`` considers both. **From 30 to 2500 points it now takes the additive kernel** unless another one predicts
   held-out points better, and beyond it compares ``InducingGP`` with the other models.
+* The additive kernel and ``choose_gp`` are faster on several cores: the BLAS threads of numpy and scipy no longer compete.
+  With 200 points in 10 dimensions on 4 cores, training takes 4 s instead of 21 s, and the choice 17 s instead of 56 s.
 
 * **Local training no longer stops short of the optimum.** ``train(method="local")``, the default, ended a run
   once an iteration improved the log-likelihood by less than a fraction ``tolerance``. It now continues once

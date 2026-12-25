@@ -20,7 +20,7 @@ Every kernel here is an object that is called like a kernel function, ``k(x1, x2
 own start values, bounds and gradient. It ignores hyperparameters beyond its own, so they can belong to the noise.
 """
 import numpy as np
-from scipy.linalg import blas
+from scipy.linalg import blas, eigh
 
 from .gp_lin_alg import dense_product
 from .kernels import _map_row_blocks, _points, _scaled_distances
@@ -88,16 +88,21 @@ class _GaussianOfOneInput:
         self.transform = 2. / r * np.cos(np.outer(np.arange(r), angle))  # values at the nodes -> coefficients
         self.transform[0] *= .5
 
-    def coefficients(self): return self.transform @ self.at_nodes @ self.transform.T
+    # Every product here is by scipy's BLAS (dense_product, eigh), however small: numpy's threads would compete with
+    # scipy's for the cores, which made training on 200 points 7 times slower on 4 cores.
+    def _in_polynomials(self, at_nodes):
+        return dense_product(dense_product(self.transform, at_nodes), self.transform.T)
 
-    def coefficients_dq(self): return self.transform @ (self.at_nodes * self.square / self.q) @ self.transform.T
+    def coefficients(self): return self._in_polynomials(self.at_nodes)
+
+    def coefficients_dq(self): return self._in_polynomials(self.at_nodes * self.square / self.q)
 
     def factor(self):
         """B with B B^T = T C T^T, without the directions that add nothing."""
         C = self.coefficients()
-        values, vectors = np.linalg.eigh(.5 * (C + C.T))
+        values, vectors = eigh(.5 * (C + C.T))
         keep = values > 1e-15 * values[-1]
-        return self.T @ (vectors[:, keep] * np.sqrt(values[keep]))
+        return dense_product(self.T, vectors[:, keep] * np.sqrt(values[keep]))
 
 
 class StationaryKernel:
@@ -224,7 +229,7 @@ class AdditiveKernel(StationaryKernel):
         GT = dense_product(G, np.asfortranarray(np.column_stack([part.T for part in parts])))
         a = 0
         for i, part in enumerate(parts):
-            M = part.T.T @ GT[:, a:a + part.r]
+            M = dense_product(part.T.T, GT[:, a:a + part.r])
             a += part.r
             out[D + 1] += np.sum(M * part.coefficients()) / D
             out[D + 2 + i] = h[D + 1] / D * np.sum(M * part.coefficients_dq())
