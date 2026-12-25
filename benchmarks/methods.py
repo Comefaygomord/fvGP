@@ -122,6 +122,27 @@ def fvgp_vecchia(x, y, threads):
     yield _fvgp_predict(gp)
 
 
+@method("fvgp_additive", "regression", "ours", note="dense GP, Matern 5/2 plus a Gaussian kernel per input")
+def fvgp_additive(x, y, threads):
+    try: import fvgp.smooth_kernels  # noqa: F401
+    except ImportError: raise Unsupported("no additive kernel in this version")
+    from fvgp import GP
+    yield
+    gp = GP(x, y, kernel_function="additive")
+    gp.train()
+    yield _fvgp_predict(gp)
+
+
+@method("fvgp_inducing", "regression", "ours", note="InducingGP, smooth functions")
+def fvgp_inducing(x, y, threads):
+    try: from fvgp import InducingGP
+    except ImportError: raise Unsupported("no InducingGP in this version")
+    yield
+    gp = InducingGP(x, y)
+    gp.train()
+    yield _fvgp_predict(gp)
+
+
 # ---- Competitors, regression -------------------------------------------------------------------------------
 @method("sklearn", "regression", "competitors", "matched", note="scikit-learn, dense GP")
 def sklearn_gp(x, y, threads):

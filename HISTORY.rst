@@ -17,6 +17,17 @@ Changes
   ``args={"GPU_precision": "double"}`` always uses it. With the default kernel, K is no longer computed on the host
   and predictions run on the GPU. Measurements in dev/gpu_mixed_precision.md.
 
+* **Smooth functions and many inputs: ``GP(x, y, kernel_function="additive")``.** A Matern-5/2 kernel of all inputs plus
+  one Gaussian kernel per input (``fvgp.smooth_kernels``), with its own start values, bounds and exact gradient.
+  In 20 dimensions and 1000 points of a smooth function its error was less than half that of the default kernel and
+  of BoTorch. ``"matern52"`` and ``"rbf"`` are the default kernel with two derivatives, or all. The default does
+  not change. Measurements and limits in dev/smooth_functions.md.
+* **Many points of a smooth function: ``fvgp.InducingGP``.** A separate class with the variational bound of Titsias for the
+  part of all inputs and exact functions of one input. On smooth functions, 20 000 points in 6 to 20 dimensions
+  train in half a minute or less. For functions with fine detail, ``VecchiaGP`` stays the better model.
+* ``choose_gp`` considers both. **From 30 to 2500 points it now takes the additive kernel** unless another one predicts
+  held-out points better, and beyond it compares ``InducingGP`` with the other models.
+
 * **Local training no longer stops short of the optimum.** ``train(method="local")``, the default, ended a run
   once an iteration improved the log-likelihood by less than a fraction ``tolerance``. It now continues once
   from the best result, on the logarithm of the hyperparameters, until the gradient is small. **Trained
@@ -70,10 +81,11 @@ Changes
   exact gradient then costs the same for any number of points. One million points train in 21 s on 4 cores,
   with 1.4 GB of memory (dev/million_points_2d.md). New dependency: ``threadpoolctl``.
 * **The model is chosen automatically: ``fvgp.choose_gp(x, y)``**, or by hand with ``model="gp"``, ``"gp_gpu"``,
-  ``"tabular"``, ``"vecchia"``, ``"vecchia52"``, ``"grid"`` or ``"sle"``. Rules on the number of points, dimensions and outputs and the free memory
-  come first: the dense ``GP`` up to 5000 points, ``VecchiaGP`` above, ``GridGP`` from 300 000 points in 2-D.
+  ``"additive"``, ``"tabular"``, ``"vecchia"``, ``"vecchia52"``, ``"inducing"``, ``"grid"`` or ``"sle"``. Rules on the
+  number of points, dimensions and outputs and the free memory come first: the dense ``GP`` up to 5000 points,
+  ``VecchiaGP`` or ``InducingGP`` above, ``GridGP`` from 300 000 points in 2-D.
   With a CUDA GPU the dense ``GP`` runs there from 2000 to 20 000 points, if the memory is enough. If several
-  candidates are left (the default or the "tabular" kernel, ``VecchiaGP`` with nu = 3/2 or 5/2), they are compared by the predictive density of held-out
+  candidates are left (different kernels for example), they are compared by the predictive density of held-out
   data. ``fvgp.choose_model`` returns the choice with its reason and scores, ``fvgp.register_model`` adds a model.
   ``GP`` itself never becomes another class; its warning about the SLE kernel now names ``choose_gp``. Measurements
   in dev/model_choice.md.

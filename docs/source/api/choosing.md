@@ -19,11 +19,11 @@ choice.model.name, choice.reason, choice.scores
 
 | Data | Models | Names |
 |---|---|---|
-| Up to 5 000 points, one output | Dense [GP](GP.md): Matérn ν = 3/2, or the [tabular kernel](kernels.md) for tables of real data: skewed or repeated inputs, steps in the output; compared on the data | `"gp"`, `"tabular"` |
-| 2 000 to 20 000 points, one output, with a CUDA GPU (pytorch or cupy installed) that has room for them | The same GP on the GPU; up to 5 000 points compared with the tabular kernel, which runs on the CPU | `"gp_gpu"`, `"tabular"` |
-| More than 5 000 points (or too many for the free memory), one output | [VecchiaGP](VecchiaGP.md): Matérn ν = 3/2 or 5/2, nearest neighbors; compared on the data | `"vecchia52"`, `"vecchia"` |
+| Up to 5 000 points, one output | Dense [GP](GP.md): the [additive kernel](kernels.md) for smooth functions and many inputs (30 to 2 500 points; [InducingGP](InducingGP.md) beyond, which trains faster), Matérn ν = 3/2, or the [tabular kernel](kernels.md) for tables of real data: skewed or repeated inputs, steps in the output; compared on the data | `"additive"`, `"gp"`, `"tabular"`, `"inducing"` |
+| 2 000 to 20 000 points, one output, with a CUDA GPU (pytorch or cupy installed) that has room for them | The GP with Matérn ν = 3/2 on the GPU, compared with models on the CPU: the additive kernel up to 2 500 points and InducingGP above, the tabular kernel up to 5 000 | `"gp_gpu"`, `"additive"`, `"tabular"`, `"inducing"` |
+| More than 5 000 points (or too many for the free memory), one output | [VecchiaGP](VecchiaGP.md): Matérn ν = 3/2 or 5/2, nearest neighbors; [InducingGP](InducingGP.md) for smooth functions; compared on the data | `"vecchia52"`, `"vecchia"`, `"inducing"` |
 | 2 dimensions, 300 000 points or more, one output | [GridGP](GridGP.md): Matérn ν = 1 on a grid | `"grid"` |
-| Several outputs, inputs that are not vectors | GP | `"gp"` |
+| Fewer than 30 points, several outputs, inputs that are not vectors | GP | `"gp"` |
 | Large data on a distance of your own | GP with the sparse SLE kernel | by hand: `kernel_function=SLEKernel(distance=...)` |
 | A cluster of computers, compactly supported kernels | GP with `gp2Scale=True` | `GP` |
 

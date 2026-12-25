@@ -16,11 +16,12 @@ from .fvgp import fvGP
 from .gp_mcmc import gpMCMC, ProposalDistribution
 from .grid_gp import GridGP
 from .vecchia_gp import VecchiaGP
+from .inducing_gp import InducingGP
 from .model_choice import choose_gp, choose_model, register_model, Model
 from . import ggmp
 
 
-__all__ = ['GP', 'fvGP', 'gpMCMC', 'ProposalDistribution', 'GridGP', 'VecchiaGP', 'choose_gp',
+__all__ = ['GP', 'fvGP', 'gpMCMC', 'ProposalDistribution', 'GridGP', 'VecchiaGP', 'InducingGP', 'choose_gp',
            'choose_model', 'register_model', 'Model', 'ggmp']
 
 logger.disable('fvgp')
