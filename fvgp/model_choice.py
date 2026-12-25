@@ -42,6 +42,7 @@ GPU_MIN_POINTS = 2000           # from here on the dense GP goes to a CUDA GPU, 
 GPU_MAX_POINTS = 20000          # and up to here it takes about a minute there (dev/gpu_mixed_precision.md)
 GPU_MEMORY = 14                 # bytes per entry of K that this takes on the card, with what torch keeps reserved
 HOST_MEMORY = 3 * 8             # and on the computer, if K is asked for or the accuracy needs float64
+ADDITIVE_MAX_POINTS = 2500      # beyond, the additive kernel can take minutes to train: InducingGP takes over
 GRID_MIN_POINTS = 300000        # in 2-D, from here on GridGP trains faster than VecchiaGP, with equal errors
 COMPARE_MIN_POINTS = 30         # with fewer points a comparison says little: the first candidate is taken
 COMPARE_POINTS = 1250           # the comparison uses at most this many points
@@ -170,7 +171,8 @@ def _many(problem):
 
 
 # first, because on average it has the smaller errors; but from very few points it is too sure of itself
-register_model(Model("additive", GP, lambda p: p.simple and p.dense and p.n >= COMPARE_MIN_POINTS,
+register_model(Model("additive", GP,
+                     lambda p: p.simple and p.dense and COMPARE_MIN_POINTS <= p.n <= ADDITIVE_MAX_POINTS,
                      {"kernel_function": "additive"}))
 register_model(Model("gp", GP, lambda p: not p.simple or (p.dense and not p.dense_on_gpu)))
 register_model(Model("gp_gpu", GP, lambda p: p.dense_on_gpu, {"compute_device": "gpu"}))
@@ -179,7 +181,7 @@ register_model(Model("tabular", GP, lambda p: p.simple and p.dense, {"kernel_fun
 # nu = 5/2 first: where it is the worse one, its errors are up to 5% larger, against up to 24% the other way round
 register_model(Model("vecchia52", VecchiaGP, _many, {"nu": 2.5}))
 register_model(Model("vecchia", VecchiaGP, _many))
-register_model(Model("inducing", InducingGP, lambda p: p.simple and not p.dense))
+register_model(Model("inducing", InducingGP, lambda p: p.simple and (p.n > ADDITIVE_MAX_POINTS or not p.dense)))
 register_model(Model("grid", GridGP, lambda p: p.simple and p.D == 2 and p.n >= GRID_MIN_POINTS, alone=True))
 register_model(Model("sle", GP, lambda p: False, {"kernel_function": "sle"}))
 

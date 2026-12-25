@@ -56,6 +56,10 @@ GridGP takes nearly the same time for any number of points, so it wins beyond. T
 `terrain` has almost no noise, which makes GridGP slow; other programs ran during its row with 100 000 points.
 GridGP is never tried on a part of the data (`alone=True`): 1000 points cost it as much as a million.
 
+## Smooth functions: `"additive"` and `"inducing"`
+
+Measurements and limits in dev/smooth_functions.md.
+
 ## The comparison: nu = 3/2 or 5/2
 
 8000 points, two draws. The comparison sees 1250 points, the errors are those of the models trained on all.
@@ -120,7 +124,6 @@ tie goes to the kernel with a quarter of the hyperparameters. Always taking "tab
 
 ## Limits
 
-- Up to 5000 points there is no smoother candidate than nu = 3/2.
 - The comparison sees at most 1000 training points. A model that only becomes better with more data is missed.
 - The left-out points are drawn at random from the data: they say how well the model predicts where the data are.
 - One CUDA GPU was measured, a Tesla T4. Apple GPUs are not used: they have no float64.
