@@ -122,3 +122,19 @@ def test_what_it_refuses():
         GP(x, np.column_stack([y, y]), kernel_function="tabular", multi_task_mode="cartesian")
     with pytest.raises(ValueError, match="for_data"): TabularKernel()(x, x, np.ones(14))
     with pytest.raises(IndexError, match="14"): TabularKernel().for_data(x)(x, x, np.ones(5))
+
+
+def test_on_the_gpu():
+    """The GPU factors, the kernel and its gradient stay on the host. pytorch's CPU device stands in for a GPU."""
+    pytest.importorskip("torch")
+    x, y, _ = _table(600)
+    h = GP(x, y, kernel_function="tabular").hyperparameters
+    cpu = GP(x, y, kernel_function="tabular", init_hyperparameters=h)
+    for precision in ("mixed", "double"):
+        gpu = GP(x, y, kernel_function="tabular", init_hyperparameters=h, compute_device="gpu",
+                 args={"GPU_engine": "torch", "GPU_device": "cpu", "GPU_precision": precision})
+        trial = 1.1 * h
+        assert np.isclose(gpu.log_likelihood(trial), cpu.log_likelihood(trial), atol=1e-2)
+        assert np.allclose(gpu.marginal_likelihood.neg_log_likelihood_gradient(trial),
+                           cpu.marginal_likelihood.neg_log_likelihood_gradient(trial), rtol=1e-3, atol=1e-2)
+        assert np.allclose(gpu.posterior_mean(x[:9])["m(x)"], cpu.posterior_mean(x[:9])["m(x)"], atol=1e-5)
