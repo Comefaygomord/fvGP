@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from fvgp import GP, GridGP, Model, VecchiaGP, choose_gp, choose_model, model_choice, register_model
+from fvgp import GP, GridGP, InducingGP, Model, VecchiaGP, choose_gp, choose_model, model_choice, register_model
 from fvgp.model_choice import MODELS, Problem, candidates
 from fvgp.sle import SLEKernel
 
@@ -45,9 +45,9 @@ def test_rules():
     big = 1e15
     def names(n, D, outputs=1, memory=big):
         return [m.name for m in MODELS.values() if m.suits(Problem(n, D, outputs, memory))]
-    assert names(100, 3) == names(5000, 3) == ["gp"]
-    assert names(5001, 3) == names(10 ** 7, 1) == ["vecchia52", "vecchia"]
-    assert names(4000, 3, memory=1e8) == ["vecchia52", "vecchia"]                 # no room for the matrix
+    assert names(100, 3) == names(5000, 3) == ["additive", "gp"]
+    assert names(5001, 3) == names(10 ** 7, 1) == ["vecchia52", "vecchia", "inducing"]
+    assert names(4000, 3, memory=1e8) == ["vecchia52", "vecchia", "inducing"]                 # no room for the matrix
     assert names(10 ** 6, 3, outputs=2) == names(10 ** 6, 0) == ["gp"]            # several outputs, or not vectors
     assert "grid" in names(10 ** 6, 2) and "grid" not in names(10 ** 6, 3)
 
@@ -121,10 +121,14 @@ def test_smooth_and_rough_functions(monkeypatch):
     rng = np.random.default_rng(0)
     x = rng.random((400, 2))
     smooth = np.sin(5 * x[:, 0]) * np.cos(4 * x[:, 1]) + 1e-3 * rng.standard_normal(400)
+    assert choose_model(x, smooth, classes={VecchiaGP}).model.name == "vecchia52"
     gp = choose_gp(x, smooth)
-    assert isinstance(gp, VecchiaGP) and gp.nu == 2.5 and len(gp.y_data) == 400
+    assert isinstance(gp, InducingGP) and len(gp.y_data) == 400
     rough = np.abs(np.sin(9 * x[:, 0])) + np.sign(x[:, 1] - 0.5) + 1e-3 * rng.standard_normal(400)
-    assert choose_gp(x, rough).nu == 1.5
+    assert choose_model(x, rough, classes={VecchiaGP}).model.name == "vecchia"
+    monkeypatch.setattr(model_choice, "DENSE_MAX_POINTS", 5000)
+    choice = choose_model(x, smooth)
+    assert set(choice.scores) == {"additive", "gp"} and choice.model.name == "additive"
 
 
 def test_by_hand():
@@ -136,7 +140,7 @@ def test_by_hand():
     assert gp.nu == 2.5 and gp.neighbors == 7 and gp.noise_known
     assert isinstance(choose_gp(x, y, model="grid", nodes=30), GridGP)
     assert isinstance(choose_gp(x, y, model="sle").prior.kernel, SLEKernel)
-    with pytest.raises(ValueError, match="'auto', 'gp'"): choose_gp(x, y, model="forest")
+    with pytest.raises(ValueError, match="'auto', 'additive', 'gp'"): choose_gp(x, y, model="forest")
     with pytest.raises(ValueError, match="name of the choice"): register_model(Model("auto", GP, lambda p: True))
 
 

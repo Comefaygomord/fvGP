@@ -127,13 +127,14 @@ def register_model(model):
     MODELS[model.name] = model
 
 
+# first, because on average it predicts better, by far for few points and many inputs, where a comparison says little
+register_model(Model("additive", GP, lambda p: p.simple and p.dense, {"kernel_function": "additive"}))
 register_model(Model("gp", GP, lambda p: not p.simple or p.dense))
 # nu = 5/2 first: where it is the worse one, its errors are up to 5% larger, against up to 24% the other way round
 register_model(Model("vecchia52", VecchiaGP, lambda p: p.simple and not p.dense, {"nu": 2.5}))
 register_model(Model("vecchia", VecchiaGP, lambda p: p.simple and not p.dense))
+register_model(Model("inducing", InducingGP, lambda p: p.simple and not p.dense))
 register_model(Model("grid", GridGP, lambda p: p.simple and p.D == 2 and p.n >= GRID_MIN_POINTS, alone=True))
-register_model(Model("additive", GP, lambda p: False, {"kernel_function": "additive"}))
-register_model(Model("inducing", InducingGP, lambda p: False))
 register_model(Model("sle", GP, lambda p: False, {"kernel_function": "sle"}))
 
 
@@ -233,7 +234,8 @@ def choose_gp(x_data, y_data, noise_variances=None, model="auto", **kwargs):
     x_data, y_data, noise_variances
         As for :py:class:`fvgp.GP`.
     model : str, optional
-        "auto" (default): :py:func:`choose_model` picks. By hand: "gp", the dense :py:class:`fvgp.GP`; "vecchia" and
+        "auto" (default): :py:func:`choose_model` picks. By hand: "gp", the dense :py:class:`fvgp.GP`; "additive", the
+        same with the kernel for smooth functions and many inputs; "inducing", :py:class:`fvgp.InducingGP`; "vecchia" and
         "vecchia52", :py:class:`fvgp.VecchiaGP` with a Matern kernel of smoothness 3/2 or 5/2; "grid",
         :py:class:`fvgp.GridGP`; "sle", a GP with the sparse SLE kernel; or any other name in
         ``fvgp.model_choice.MODELS``.
