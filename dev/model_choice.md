@@ -62,7 +62,7 @@ Measurements and limits in dev/smooth_functions.md.
 
 ## The comparison: nu = 3/2 or 5/2
 
-8000 points, two draws. The comparison sees 1250 points, the errors are those of the models trained on all.
+8000 points, two draws, before the comparison left out one point at a time (dev/training_speed_2.md). The comparison sees 1250 points, the errors are those of the models trained on all.
 
 | Problem | draw | error, nu = 3/2 | error, nu = 5/2 | chosen | error above the better one | time of the comparison |
 |---|---|---|---|---|---|---|

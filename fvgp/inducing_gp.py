@@ -108,6 +108,9 @@ class _Polynomials:
         return np.column_stack(blocks)
 
 
+MOVED = 0.7      # the inducing points are chosen again if a length scale has moved by more than that, in logarithm
+
+
 class InducingGP(VecchiaGP):
     """
     Gaussian process regression for many points of a smooth function, on an ordinary computer.
@@ -340,9 +343,9 @@ class InducingGP(VecchiaGP):
 
         L-BFGS-B starts from the current hyperparameters and from shorter length scales, on a quarter of
         ``coarse_points`` random points with fewer inducing points. The better result climbs on with ``coarse_points``
-        points and then with all, by quasi-Newton steps that start from the curvature found before. The inducing points are chosen again in between, for the
-        length scales found. After appends of less than a fifth of the data only the last steps are done, from the last
-        optimum.
+        points and then with all, by quasi-Newton steps that start from the curvature found before. The
+        inducing points are chosen again in between, for the length scales found. After appends of less than a fifth
+        of the data only the last steps are done, from the last optimum.
         """
         bounds = self.get_hyperparameter_bounds() if hyperparameter_bounds is None \
             else np.array(hyperparameter_bounds, dtype=float)
@@ -350,6 +353,7 @@ class InducingGP(VecchiaGP):
             raise ValueError("hyperparameter_bounds must be one row [lower, upper], 0 < lower < upper, "
                              "per hyperparameter.")
         bounds, n, D = np.log(bounds), len(self.y_data), self.x_data.shape[1]
+        negligible = 0.01 * len(bounds)             # far less than the likelihood leaves open: see GP._negligible_gain
 
         def evaluate(t, sums, Z):
             # K_uu can fail to factor where the length scales are far too long: a step the optimizers take back
@@ -381,16 +385,16 @@ class InducingGP(VecchiaGP):
             curvature = quasi_newton.curvature(lambda t: evaluate(t, sums, Z)[1], t, bounds)
         else: size, curvature = resume.points, resume.curvature
         if n > 1.5 * coarse_points and coarse_points > 1.5 * size:              # nearer first, at a lower price
-            sums, inducing = part(coarse_points)
-            Z = inducing(t)
+            sums, _ = part(coarse_points)       # with all the inducing points, on which the best length scales depend
+            Z = self._choose_inducing(np.exp(t), self._order[:coarse_points], self.inducing_points)
             t, _, curvature = quasi_newton.climb(lambda t: evaluate(t, sums, Z), t, curvature * (coarse_points / size),
-                                                 bounds, max_iter, gain=.05)
+                                                 bounds, max_iter, gain=negligible)
             size = coarse_points
         curvature, sums = curvature * (n / size), self._all()
         for _ in range(3):
             old, Z = t, self._choose_inducing(np.exp(t), self._order, min(self.inducing_points, n))
-            t, _, curvature = quasi_newton.climb(lambda t: evaluate(t, sums, Z), t, curvature, bounds, max_iter, gain=.2)
-            if np.max(np.abs(t - old)[1:D + 1]) < .3: break
+            t, _, curvature = quasi_newton.climb(lambda t: evaluate(t, sums, Z), t, curvature, bounds, max_iter, gain=negligible)
+            if np.max(np.abs(t - old)[1:D + 1]) < MOVED: break
         logger.debug("InducingGP training, {} points: hyperparameters {}", n, np.exp(t))
         self.set_hyperparameters(np.exp(t))
         self._Z = Z
@@ -426,17 +430,23 @@ class InducingGP(VecchiaGP):
 
     def _predict(self, x, neighbors=None):
         """Posterior mean and variance of f at every x."""
+        mean, variance, rest = self._predict_parts(x)
+        return mean, variance + rest
+
+    def _at_data(self): return self._predict_parts(self.x_data)
+
+    def _predict_parts(self, x):
+        """Posterior mean and variance of the features' part of f, and the prior variance that the features leave out."""
         state, mean = self._state(), self._mean()
         total = self.hyperparameters[0] + self._split(self.hyperparameters)[2]
 
         def work(part):
             P = self._features(x[part])
             half = solve_triangular(state.factor, P.T, lower=True, check_finite=False)
-            rest = np.maximum(total - np.einsum('ij,ij->i', P, P), 0.)      # of the prior variance
-            return mean + P @ state.weights, np.einsum('ij,ij->j', half, half) + rest
-        if len(x) == 0: return np.empty(0), np.empty(0)
-        means, variances = zip(*_map(work, _slices(0, len(x), _ROWS)))
-        return np.concatenate(means), np.concatenate(variances)
+            rest = np.maximum(total - np.einsum('ij,ij->i', P, P), 0.)
+            return mean + P @ state.weights, np.einsum('ij,ij->j', half, half), rest
+        if len(x) == 0: return np.empty(0), np.empty(0), np.empty(0)
+        return tuple(np.concatenate(part) for part in zip(*_map(work, _slices(0, len(x), _ROWS))))
 
     def posterior_mean(self, x_pred):
         """The posterior mean at x_pred, shape (V, D): a dict with "x" and "m(x)", shape (V)."""

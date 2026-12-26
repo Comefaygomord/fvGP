@@ -965,6 +965,14 @@ class GPkv:
         else:
             raise Exception("K+V not possible with the given formats")
 
+    def inverse_diagonal(self):
+        """The diagonal of (K+V)^-1, for the dense modes."""
+        if self.mode in ("CholInv", "Inv"): return np.diag(self.KVinv).copy()
+        if self.mode == "Chol" and self.U is None:
+            return np.diag(calculate_inv_from_chol(self.Chol_factor, compute_device=self.compute_device, args=self.args,
+                                                   triangle=True)).copy()
+        raise NotImplementedError(f"The diagonal of the inverse is not available with linalg_mode {self.mode!r}.")
+
     def solve(self, b, x0=None):
         """(K+V)^-1 b for the current state; for a split kernel K = S + U U^T."""
         if self.split_factor is None: return self._solve_KV(b, x0=x0)

@@ -78,6 +78,8 @@ trained from one start, computed from the data, in logarithmic coordinates and a
 but not the accuracy. From 3000 points on, the 60 iterations run on a quarter of the data and 15 more on all: at 2000 points on 3 tables
 this took 10 s instead of 26 s, RMSE 0.212 instead of 0.210.
 
+Since 2026-12-26 it is 35 iterations, from 900 points on on half of them, at most 1250, then up to 15 on all (dev/training_speed_2.md).
+
 ## Tried and rejected
 
 - Predictions of trees, out of fold, as inputs or as prior mean, and a weighted average of trees and GP: little or no gain once the

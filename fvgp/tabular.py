@@ -27,6 +27,7 @@ from scipy.special import ndtri
 from .gp_dense import ON_POINTS_BLOCK, lower_factor
 from .gp_lin_alg import dense_product
 from .kernels import _map_row_blocks
+from .weak_prior import ranges
 
 GROWTH = 1.2        # the ranks are taken again once the data have grown by this factor
 
@@ -85,9 +86,10 @@ class TabularKernel:
     interpolated, and beyond the data it is that of the outermost point.
     """
 
-    SUBSET_MIN_POINTS = 3000        # from here on GP.train starts on a quarter of the data: fewer mislead it
-    MAX_ITER = 60                   # iterations of GP.train by default; more improve the likelihood, not the predictions
-    MAX_ITER_AFTER_SUBSET = 15      # on all the data, after those on the quarter
+    SUBSET_MIN_POINTS = 900         # from here on the first iterations are done on half of the points, at most SUBSET_POINTS
+    SUBSET_POINTS = 1250
+    MAX_ITER = 35                   # iterations of GP.train by default; more improve the likelihood, not the predictions
+    MAX_ITER_AFTER_SUBSET = 15      # on all the data, after those on the half
 
     def __init__(self):
         self.x = self.tables = None
@@ -178,6 +180,12 @@ class TabularKernel:
         """Where training starts: both parts equal, every coordinate with the same small influence."""
         spread, variance = self._spread(x), float(np.var(y)) or 1.0
         return np.tile(np.append(0.5 * variance, spread * np.sqrt(len(spread))), 2)
+
+    def typical_length_scales(self, x):
+        """One value per hyperparameter, nan for the signal variances (:py:mod:`fvgp.weak_prior`)."""
+        D, spread = x.shape[1], 3.5 * self._spread(x)           # 3.5 standard deviations: the range of evenly spread values
+        smooth = np.sqrt(D) * np.concatenate([ranges(x), spread[D:]])
+        return np.concatenate([[np.nan], smooth, [np.nan], np.sqrt(D) * spread])
 
     def hyperparameter_bounds(self, x, y):
         """Bounds for training on (x, y), shape (4 D + 2, 2)."""

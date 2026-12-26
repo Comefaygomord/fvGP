@@ -9,6 +9,14 @@ Unreleased
 Changes
 ~~~~~~~
 
+* **``choose_gp`` with training is again about 5 times faster at 200 points and 2.5 times at 500 to 2000 points, with
+  the same or a slightly smaller error.** Every model is trained once instead of five times and predicts every point from the others
+  by a formula: the new ``leave_one_out()`` of ``GP``, ``VecchiaGP`` and ``InducingGP``. The comparison starts with 300 points and goes
+  on to more only with the models that can still win. With 15 000 points and more little changes. Measurements: ``dev/training_speed_2.md``.
+* **``train(weak_prior=True)``**: a weak prior on the length scales (``fvgp.weak_prior``) for up to 500 points. It is the default for the
+  GPs of ``choose_gp`` only.
+* The tabular kernel takes at most 35 iterations of training, and its learned noise is at least 1e-4 of the variance of
+  y. A table with repeated lines could make it next to nothing, and the predicted uncertainties with it.
 * **Training takes about half the time or less, with the same accuracy.** ``train(method="local")``, the default, ends with
   quasi-Newton steps from a curvature that it measures on few of the data, and leaves starts that are behind after
   15 iterations (``fvgp.quasi_newton``). The restarts run on a quarter of the data from 500 points on (was 1000).
