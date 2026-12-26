@@ -103,7 +103,7 @@ def test_the_better_prediction_wins(models, known):
     for name, mean in (("off", 3.0), ("close", 0.4), ("far", 9.0)): models(name, mean=mean)
     choice = choose_model(x, y, v)
     assert choice.model.name == "close" and "best" in choice.reason
-    test = np.concatenate([test for _, test in model_choice._splits(len(x), np.random.default_rng(0))])
+    test = np.concatenate([test for _, test in model_choice._splits(np.arange(len(x)))])
     assert sorted(test) == list(range(len(x)))                                     # every point is predicted once
     variance = 1.0 + (0.01 if known else 0.0)
     assert np.isclose(choice.scores["close"],
@@ -135,7 +135,23 @@ def test_few_and_many_points(models):
     assert choice.model.name == "a" and "too few" in choice.reason and not Constant.built
     x, y = _data(3000)
     choose_model(x, y)
-    assert Constant.built == [1000, 1000]
+    # five parts of 300 points, and then of 1250, for both
+    assert Constant.built == 10 * [240] + 10 * [1000]
+    Constant.built.clear()
+    x, y = _data(700)                                                              # 350 points would say little more
+    choose_model(x, y)
+    assert Constant.built == 10 * [240]
+
+
+def test_only_what_can_still_win_gets_more_points(models):
+    x, y = _data(3000)
+    models("far", mean=9.0)
+    models("close", mean=0.4)
+    assert choose_model(x, y).model.name == "close" and Constant.built == 10 * [240]
+    models("as close", mean=0.41)
+    Constant.built.clear()
+    choice = choose_model(x, y)
+    assert Constant.built == 15 * [240] + 10 * [1000] and set(choice.scores) == {"far", "close", "as close"}
 
 
 def test_a_failing_model_does_not_win(models):
@@ -151,12 +167,12 @@ def test_a_failing_model_does_not_win(models):
 def test_smooth_and_rough_functions(monkeypatch):
     monkeypatch.setattr(model_choice, "DENSE_MAX_POINTS", 50)
     rng = np.random.default_rng(0)
-    x = rng.random((400, 2))
-    smooth = np.sin(5 * x[:, 0]) * np.cos(4 * x[:, 1]) + 1e-3 * rng.standard_normal(400)
+    x = rng.random((1000, 2))
+    smooth = np.sin(5 * x[:, 0]) * np.cos(4 * x[:, 1]) + 1e-3 * rng.standard_normal(1000)
     assert choose_model(x, smooth, classes={VecchiaGP}).model.name == "vecchia52"
     gp = choose_gp(x, smooth)
-    assert isinstance(gp, InducingGP) and len(gp.y_data) == 400
-    rough = np.abs(np.sin(9 * x[:, 0])) + np.sign(x[:, 1] - 0.5) + 1e-3 * rng.standard_normal(400)
+    assert isinstance(gp, InducingGP) and len(gp.y_data) == 1000
+    rough = np.abs(np.sin(9 * x[:, 0])) + np.sign(x[:, 1] - 0.5) + 1e-3 * rng.standard_normal(1000)
     assert choose_model(x, rough, classes={VecchiaGP}).model.name == "vecchia"
     monkeypatch.setattr(model_choice, "DENSE_MAX_POINTS", 5000)
     choice = choose_model(x, smooth)

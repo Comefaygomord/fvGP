@@ -16,6 +16,7 @@ from .gp_posterior import GPposterior
 from .gp_kv import GPkv, sequential_linalg_state
 from .kernels import CoregionalizationKernel, COREGIONALIZATION_MAX_OUTPUTS
 from . import quasi_newton, sle, smooth_kernels
+from .weak_prior import WeakPrior, ranges
 from .tabular import TabularKernel
 import importlib
 warnings.simplefilter("once", UserWarning)
@@ -26,10 +27,11 @@ warnings.simplefilter("once", UserWarning)
 # `_dec_ref` callbacks from the previous GP's scatter activity.
 _GP_INSTANCES_PER_CLIENT = weakref.WeakValueDictionary()
 
-_SUBSET_MIN_POINTS = 500      # from here on the restarts of GP.train run on a part of the data:
+_SUBSET_MIN_POINTS = 501      # from here on the restarts of GP.train run on a part of the data:
 _SUBSET_POINTS = 250          # on a quarter, but at least on so many points
 
 # TODO: also search below "TODO" 
+
 
 class GP:
     """
@@ -1172,8 +1174,11 @@ class GP:
                                                "the training in the non-Euclidean setting")
         if self.likelihood.learns_noise(self.hyperparameters):
             variance, start = np.var(self.y_data), default_noise_variance(self.y_data)
+            # tables repeat lines: learned from exact repetitions alone, the noise would be next to nothing, and so would the
+            # predicted uncertainty at a line that comes back with another value
+            least = 1e-4 if isinstance(self._kernel, TabularKernel) else 1e-6
             return np.vstack([self._default_kernel_bounds(self.hyperparameters[:-1]),
-                              [min(1e-6 * variance, start), max(variance, start)]])
+                              [min(least * variance, start), max(variance, start)]])
         return self._default_kernel_bounds(self.hyperparameters)
 
     def _default_kernel_size(self, kernel):
@@ -1238,6 +1243,7 @@ class GP:
               mcmc_log_scale="auto",
               n_restarts=None,
               restart_on_subset=True,
+              weak_prior=None,
               bo_args=None,
               local_optimizer="L-BFGS-B",
               global_optimizer="genetic",
@@ -1324,6 +1330,12 @@ class GP:
             Default True. False runs every restart on all the
             data. Used only for synchronous training of the marginal likelihood with ``L-BFGS-B``,
             without constraints, and not in Kronecker mode.
+        weak_prior : bool, optional
+            For ``method='local'``, not asynchronous, with the default objective and the default, a smooth or the tabular
+            kernel, and at most 500 points: maximize the likelihood times a weak prior on the length scales
+            (:py:mod:`fvgp.weak_prior`). With few points this predicts better on average, and ``n_restarts`` is then 2 by default: the usual
+            start, and one with length scales three times shorter. The default is the
+            attribute ``weak_prior`` of the GP: False, but True for the GPs of :py:func:`fvgp.choose_gp`.
         tolerance : float, optional
             Used as termination criterion for local optimizers. Default = 0.0001. ``method='local'``
             with ``L-BFGS-B`` and no constraints then continues once from the best result, on the
@@ -1508,9 +1520,14 @@ class GP:
         # better than five with starts drawn from the bounds (dev/tabular.md).
         tabular = isinstance(self._kernel, TabularKernel)
         defaults = n_restarts is None and init_hyperparameters is None and hyperparameter_bounds is None
-        if n_restarts is None: n_restarts = 1 if tabular else 5
+        if weak_prior is None: weak_prior = self.weak_prior
+        with_prior = (weak_prior and method == "local" and not asynchronous and objective_function is None and
+                      self._typical_length_scales() is not None and len(self.x_data) < _SUBSET_MIN_POINTS)
+        # its limit of iterations prevents overfitting, which the prior does in less time (dev/training_speed_2.md)
+        if with_prior: tabular = False
+        if n_restarts is None: n_restarts = 1 if isinstance(self._kernel, TabularKernel) else 2 if with_prior else 5
         own_max_iter = max_iter is None
-        if own_max_iter: max_iter = TabularKernel.MAX_ITER if tabular and method == "local" else 10000
+        if own_max_iter: max_iter = TabularKernel.MAX_ITER if isinstance(self._kernel, TabularKernel) and method == "local" else 10000
 
         #gp2Scale checks
         # This must stay ahead of the method checks below: gp2Scale already owns the Dask
@@ -1589,6 +1606,9 @@ class GP:
         if objective_function_hessian is None:
             objective_function_hessian = self.marginal_likelihood.neg_log_likelihood_hessian
 
+        prior = self._prior_for_few_points() if with_prior else None
+        if prior is not None: objective_function, objective_function_gradient = self._with_prior(prior)
+
         # For `bo`, hand the optimizer the likelihood's own precision when it has one.
         # In the sparse modes the log-determinant is a stochastic-Lanczos estimate, so
         # the marginal likelihood really is a noisy observation and imate already reports
@@ -1639,15 +1659,22 @@ class GP:
         details = None if user_provided_obj or method != "local" else {}
         curvature = None if resume is None or resume.curvature is None else \
             resume.curvature * len(self.x_data) / resume.points
-        further_starts = ()
+        further_starts = []
+        if with_prior and n_restarts > 1:           # a smooth and a rough function are the two optima to tell apart
+            further_starts = [prior.shorter(init_hyperparameters)]
         if resume is not None:
-            if tabular and 2 * resume.points < len(self.x_data): resume = None      # not converged: see MAX_ITER
-            elif few_new or len(self.x_data) >= _SUBSET_MIN_POINTS: on_subset, n_restarts = False, 1
+            # not converged (see MAX_ITER), or on the smooth side of the optimum, where the prior held it
+            if tabular and (resume.weak_prior or 5 * resume.points < len(self.x_data)):
+                resume, init_hyperparameters = None, resume.start
+            elif few_new or resume.points == len(self.x_data) or len(self.x_data) >= _SUBSET_MIN_POINTS or \
+                    with_prior and resume.points >= _SUBSET_POINTS:
+                on_subset, n_restarts = False, 1
             # with few points another sample can have another optimum, so all the starts are tried
             elif tabular: resume, init_hyperparameters = None, resume.start
-            else: curvature, further_starts = None, [resume.start]
+            else: curvature, further_starts = None, [resume.start] + further_starts
         first = np.array(init_hyperparameters, dtype=float)
-        local_log_scale = "auto" if tabular and local_optimizer == "L-BFGS-B" and not constraints else False
+        local_log_scale = "auto" if isinstance(self._kernel, TabularKernel) and local_optimizer == "L-BFGS-B" and \
+            not constraints else False
 
         if not asynchronous:
           # these ask for the gradient where they just asked for the likelihood
@@ -1656,13 +1683,16 @@ class GP:
           with sequential_linalg_state(self.args, method):
             with sharing:
               if on_subset:
-                  start = self._optimum_on_subset(hyperparameter_bounds, init_hyperparameters, tolerance=tolerance,
+                  start = self._optimum_on_subset(hyperparameter_bounds, init_hyperparameters,
+                                                  tolerance=100. * tolerance if tabular else tolerance,
                                                   max_iter=max_iter, n_restarts=n_restarts, info=info)
                   if start is not None:
                       (init_hyperparameters, curvature), n_restarts = start, 1
                       local_log_scale = "auto"
               if tabular and own_max_iter and (resume is not None or on_subset and start is not None):
                   max_iter = TabularKernel.MAX_ITER_AFTER_SUBSET
+              if resume is not None and curvature is None and n_restarts == 1 and isinstance(self._kernel, TabularKernel):
+                  curvature = self._estimated_curvature(hyperparameter_bounds, init_hyperparameters)
               if curvature is not None:
                   if not few_new:
                       seen = len(self.x_data) // 4 if resume is None else resume.points
@@ -1671,7 +1701,8 @@ class GP:
                   hyperparameters, _, details["curvature"] = self.trainer.climb(
                       objective_function, objective_function_gradient, hyperparameter_bounds, init_hyperparameters,
                       curvature=curvature, tolerance=tolerance, max_iter=max_iter, info=info,
-                      objective_error=self.marginal_likelihood.evaluation_error)
+                      objective_error=self.marginal_likelihood.evaluation_error,
+                      gain=self._negligible_gain(tolerance))
               else: hyperparameters = self.trainer.train(
                   objective_function=objective_function,
                   objective_function_gradient=objective_function_gradient,
@@ -1704,11 +1735,11 @@ class GP:
             self.set_hyperparameters(hyperparameters)
             if guarded:
                 hyperparameters = self._reject_if_not_improved(
-                    method, hyperparameters, incumbent, ll_incumbent)
+                    method, hyperparameters, incumbent, ll_incumbent, prior)
             if details is not None:
                 self._trained = quasi_newton.trained_state(
                     hyperparameters, details.get("curvature"), len(self.x_data), resume if few_new else None,
-                    first if resume is None else resume.start)
+                    first if resume is None else resume.start, with_prior)
             return hyperparameters
         else:
           # in force while the objective is serialized, since that freezes the
@@ -1743,13 +1774,40 @@ class GP:
 
     ##################################################################################
     _start = _trained = None
+    weak_prior = False      # what train() does by default; choose_gp turns it on
 
     def _resume(self, trained):
         """Let the next ``train()`` go on from ``trained``, the ``_trained`` of a GP of the same kind on part of this data,
         or on data like it, whose hyperparameters this one was made with. It then takes the last steps only (with few points
         the start is one more of several), unless the hyperparameters change before or it is called with bounds, a start
         or a number of restarts."""
-        self._start = trained
+        self._start, self.weak_prior = trained, trained.weak_prior
+
+    def _typical_length_scales(self):
+        """The typical value of every hyperparameter that is a length scale, nan for the others; None if the layout of the
+        hyperparameters is not known."""
+        kernel, D = self._kernel, self.input_set_dim
+        if not self._Euclidean or self._kronecker or self.gp2Scale: return None
+        if self.marginal_likelihood.default_kernel and self.index_set_dim == D:
+            typical = np.append(np.nan, np.sqrt(D) * ranges(self.x_data))
+        elif hasattr(kernel, "typical_length_scales"): typical = kernel.typical_length_scales(self.x_data)
+        else: return None
+        missing = len(self.hyperparameters) - len(typical)
+        return np.append(typical, np.full(missing, np.nan)) if missing >= 0 else None
+
+    def _prior_for_few_points(self): return WeakPrior(self._typical_length_scales())
+
+    def _negligible_gain(self, tolerance):
+        """When to stop: with many points at 0.03 in log-likelihood per hyperparameter by default. Of k hyperparameters, those that
+        the data allow, a sample of the posterior distribution, are on average k / 2 below the maximum."""
+        return 100. * tolerance * (3. * len(self.hyperparameters) if len(self.x_data) >= _SUBSET_MIN_POINTS else 1.)
+
+    def _with_prior(self, prior):
+        """The objective of training and its gradient, with a prior on the length scales."""
+        likelihood = self.marginal_likelihood
+        return (lambda hyperparameters: likelihood.neg_log_likelihood(hyperparameters) + prior(hyperparameters),
+                lambda hyperparameters: likelihood.neg_log_likelihood_gradient(hyperparameters) +
+                prior.gradient(hyperparameters))
 
     def _optimum_on_subset(self, bounds, init_hyperparameters, **training):
         """The more likely, on all the data, of ``init_hyperparameters`` and what ``train(method='local')``
@@ -1759,18 +1817,33 @@ class GP:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                part = self._on_part(max(n // 4, min(n, _SUBSET_POINTS)), init_hyperparameters)
-                part.train(hyperparameter_bounds=bounds, method="local", accept_only_if_improved=False, **training)
+                tabular = isinstance(self._kernel, TabularKernel)
+                size = min(n // 2, TabularKernel.SUBSET_POINTS) if tabular else max(n // 4, min(n, _SUBSET_POINTS))
+                part = self._on_part(size, init_hyperparameters)
+                part.train(hyperparameter_bounds=bounds, method="local", accept_only_if_improved=False,
+                           weak_prior=False, restart_on_subset=not tabular, **training)
             # without an argument the likelihood of the hyperparameters in force, which is cached
             known = np.array_equal(init_hyperparameters, self.hyperparameters)
             before = self.log_likelihood(None if known else init_hyperparameters)
-            better = self.log_likelihood(part.hyperparameters) > before
+            after = self.log_likelihood(part.hyperparameters)
+            better = after > before
             curvature = part._trained.curvature
+            if better and curvature is None:                # it stopped on the way, as the tabular kernel wants it
+                curvature = part._estimated_curvature(bounds, part.hyperparameters)
             if better: return part.hyperparameters, None if curvature is None else curvature * n / len(part.x_data)
             return np.array(init_hyperparameters, dtype=float), None
         except Exception as e:
             logger.debug("No training on a subset of the data: {}", e)
             return None
+
+    def _estimated_curvature(self, bounds, hyperparameters):
+        """The curvature of the log-likelihood, in logarithmic coordinates, from a few points: enough for the first steps."""
+        part = self._on_part(min(len(self.x_data), _SUBSET_POINTS), hyperparameters)
+        likelihood = part.marginal_likelihood
+        with likelihood.keep_last_evaluation():
+            _, _, curvature = self.trainer.climb(likelihood.neg_log_likelihood, likelihood.neg_log_likelihood_gradient,
+                                                 bounds, np.array(hyperparameters, dtype=float), max_iter=0)
+        return curvature * len(self.x_data) / len(part.x_data)
 
     def _on_part(self, size, hyperparameters):
         """This GP on ``size`` random points of its data."""
@@ -1810,15 +1883,15 @@ class GP:
                 with likelihood.keep_last_evaluation():
                     hyperparameters, _, found = self.trainer.climb(
                         likelihood.neg_log_likelihood, likelihood.neg_log_likelihood_gradient, bounds, hyperparameters,
-                        curvature=curvature * size / n, tolerance=10. * tolerance, max_iter=max_iter,
-                        objective_error=likelihood.evaluation_error)
+                        curvature=curvature * size / n, max_iter=max_iter,
+                        objective_error=likelihood.evaluation_error, gain=self._negligible_gain(tolerance))
                 curvature = found * n / size
             except Exception as e:
                 logger.debug("No training on a part of the data: {}", e)
                 break
         return hyperparameters, curvature
 
-    def _reject_if_not_improved(self, method, hyperparameters, incumbent, ll_incumbent):
+    def _reject_if_not_improved(self, method, hyperparameters, incumbent, ll_incumbent, prior=None):
         """Roll back to `incumbent` when training moved the likelihood the wrong way.
 
         Called with the trained hyperparameters already in force, so `log_likelihood()`
@@ -1826,6 +1899,7 @@ class GP:
         costs anything: one further `set_hyperparameters`.
         """
         ll_new = self.log_likelihood()
+        if prior is not None: ll_new, ll_incumbent = ll_new - prior(hyperparameters), ll_incumbent - prior(incumbent)
         # In the sparse modes the log-determinant is a stochastic-Lanczos estimate, so the
         # likelihood is a noisy observation and a strict `<` near the optimum would reject
         # good proposals about as often as bad ones. Both evaluations carry that noise;
@@ -2216,6 +2290,28 @@ class GP:
             ``dS/dx``, laid out as in :py:meth:`joint_gp_prior`.
         """
         return self.posterior.joint_gp_prior_grad(x_pred, direction, x_out=x_out)
+
+    ###########################################################################
+    def leave_one_out(self):
+        """
+        What the GP predicts for every observation from all the others, with the hyperparameters in force. It costs one matrix
+        inverse, not one GP per point (Rasmussen and Williams 2006, eqs. 5.10 to 5.12): with a = (K + V)^-1 (y - m) and
+        q the diagonal of (K + V)^-1, the prediction without y_i is y_i - a_i / q_i with the variance 1 / q_i.
+
+        Compare it with the observations to see how well the GP predicts, without test data. The hyperparameters
+        have seen all the points, so with many hyperparameters and few points it is somewhat too optimistic.
+        For dense GPs, with ``linalg_mode`` "Chol", "CholInv" or "Inv".
+
+        Return
+        ------
+        solution : dict
+            "x": the data points; "m(x)" and "v(x)": means and variances, the latter with the noise, shaped as ``y_data``
+            in the GP: (V) for one output, else (V, No), where "v(x)" is that of every output.
+        """
+        q = self.kv.inverse_diagonal()[:, None]
+        mean, variance = self.y_data - self.kv.KVinvY.reshape(self.y_data.shape) / q, np.broadcast_to(1. / q, self.y_data.shape)
+        if self.y_data.shape[1] == 1: mean, variance = mean[:, 0], variance[:, 0]
+        return {"x": self.x_data, "m(x)": mean, "v(x)": variance.copy()}
 
     ###########################################################################
     def gp_entropy(self, x_pred, x_out=None):
@@ -2950,7 +3046,7 @@ class GP:
             posterior=self.posterior,
         )
         # where training goes on, once there was one
-        state.update({name: self.__dict__[name] for name in ("_start", "_trained") if name in self.__dict__})
+        state.update({name: self.__dict__[name] for name in ("_start", "_trained", "weak_prior") if name in self.__dict__})
         return state
 
     def __setstate__(self, state):

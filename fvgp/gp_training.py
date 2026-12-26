@@ -847,10 +847,10 @@ class GPtraining:
 
     @staticmethod
     def climb(objective_function, objective_function_gradient, hyperparameter_bounds, x, curvature=None, tolerance=0.0001,
-              max_iter=120, info=False, objective_error=None):
+              max_iter=120, info=False, objective_error=None, gain=None):
         """The minimum of a negative log-likelihood near ``x``, by quasi-Newton steps for the logarithms of the
         hyperparameters (:py:mod:`fvgp.quasi_newton`), until the next one promises less than ``100 * tolerance``: 0.01 in
-        log-likelihood by default, a factor of 1.01 in probability.
+        log-likelihood by default, a factor of 1.01 in probability. ``gain`` replaces that limit.
 
         ``curvature`` is that at ``x``, if it is known; else it takes one gradient per hyperparameter. Returns the
         hyperparameters, the objective and the curvature there.
@@ -873,7 +873,8 @@ class GPtraining:
             if info: print(f"fvGP local iteration {iteration}: f(x)= {-value}")
             gained, last[0] = value - last[0], value
             return objective_error is not None and gained < 10. * objective_error()     # else it compares rounding errors
-        t, value, curvature = quasi_newton.climb(evaluate, t, curvature, logs, max_iter, gain=100. * tolerance, report=report)
+        t, value, curvature = quasi_newton.climb(evaluate, t, curvature, logs, max_iter,
+                                                    gain=100. * tolerance if gain is None else gain, report=report)
         return to_theta(t), -value, curvature
 
     @staticmethod

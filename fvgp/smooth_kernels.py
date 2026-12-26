@@ -27,11 +27,7 @@ from scipy.linalg import blas, lapack
 from .gp_dense import ON_POINTS_BLOCK, lower_factor
 from .gp_lin_alg import dense_product
 from .kernels import _map_row_blocks, _points, _scaled_distances
-
-
-def _ranges(x):
-    ranges = np.ptp(x, axis=0)
-    return np.where(ranges > 0., ranges, 1.)
+from .weak_prior import ranges
 
 
 def _variance(y): return float(np.var(y)) or 1.
@@ -217,10 +213,14 @@ class StationaryKernel:
 
     def default_hyperparameters(self, x, y):
         """Length scales that keep typical points correlated: distances grow with the square root of D."""
-        return np.append(_variance(y), .5 * _ranges(x) * max(1., np.sqrt(x.shape[1]) / 2.))
+        return np.append(_variance(y), .5 * ranges(x) * max(1., np.sqrt(x.shape[1]) / 2.))
+
+    def typical_length_scales(self, x):
+        """One value per hyperparameter, nan for those that are no length scales (:py:mod:`fvgp.weak_prior`)."""
+        return np.append(np.nan, np.sqrt(x.shape[1]) * ranges(x))
 
     def default_bounds(self, x, y):
-        r, v = _ranges(x), _variance(y)
+        r, v = ranges(x), _variance(y)
         # smooth kernels fit a trend by a large variance and long length scales, hence the wide bounds
         return np.vstack([[1e-4 * v, 1e3 * v], np.column_stack([r / 100., 100. * r])])
 
@@ -271,10 +271,13 @@ class AdditiveKernel(StationaryKernel):
         return out
 
     def default_hyperparameters(self, x, y):
-        return np.concatenate([super().default_hyperparameters(x, y), [_variance(y)], .5 * _ranges(x)])
+        return np.concatenate([super().default_hyperparameters(x, y), [_variance(y)], .5 * ranges(x)])
+
+    def typical_length_scales(self, x):
+        return np.concatenate([super().typical_length_scales(x), [np.nan], .5 * ranges(x)])
 
     def default_bounds(self, x, y):
-        r, v = _ranges(x), _variance(y)
+        r, v = ranges(x), _variance(y)
         return np.vstack([super().default_bounds(x, y), [1e-4 * v, 1e3 * v], np.column_stack([r / 30., 100. * r])])
 
 

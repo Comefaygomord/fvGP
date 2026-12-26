@@ -14,13 +14,14 @@ import numpy as np
 SEARCH_AGAIN = 1.2      # a model searches from several starts again once it has this many times more data
 
 
-def trained_state(hyperparameters, curvature, points, resume=None, start=None):
+def trained_state(hyperparameters, curvature, points, resume=None, start=None, weak_prior=False):
     """What training leaves for the next one: the result, the curvature there, the number of points, that at the last
-    search from several starts, and the start of that search. ``resume``: the state it went on from."""
+    search from several starts, the start of that search, and whether there was a prior on the length scales. ``resume``: the state it went on from."""
     if resume is not None and not still_good(resume, points): resume = None
     return SimpleNamespace(hyperparameters=np.array(hyperparameters), curvature=curvature, points=points,
                            searched=points if resume is None else resume.searched,
-                           start=start if resume is None else resume.start)
+                           start=start if resume is None else resume.start,
+                           weak_prior=weak_prior)
 
 
 def still_good(trained, points):
@@ -59,7 +60,8 @@ def _step(H, slope):
 
 def climb(evaluate, t, H, bounds, max_iter, gain=0.01, report=None):
     """
-    Projected quasi-Newton ascent (BFGS) from t, until the next step promises less than ``gain``.
+    Projected quasi-Newton ascent (BFGS) from t, until the next step promises less than ``gain``, or a
+    step of less than ten times that has gained what it promised.
 
     ``evaluate(t)`` returns the value and its gradient, or a function without arguments that computes the gradient
     if called right away: a step that is taken back does not need it. ``H`` is the curvature at t. ``report(t, value, iteration)``,
@@ -76,10 +78,16 @@ def climb(evaluate, t, H, bounds, max_iter, gain=0.01, report=None):
         if 0.5 * slope @ step < gain: break
         for _ in range(10):
             new = np.clip(t + step, *bounds.T)
+            expected = slope @ (new - t) - 0.5 * (new - t) @ H @ (new - t)
             new_value, new_slope = evaluate(new)
             if new_value >= value: break
             step = step / 4
         else: break
+        # a small step that gained what the parabola says leaves next to nothing: the last gradient would only confirm it
+        if expected < 10. * gain and abs(new_value - value - expected) <= 0.3 * expected:
+            t, value = new, new_value
+            if report is not None: report(t, value, iteration + 1)
+            break
         new_slope = of(new_slope)
         s, d = new - t, slope - new_slope
         if s @ d > 1e-10 * np.linalg.norm(s) * np.linalg.norm(d):

@@ -524,6 +524,24 @@ class VecchiaGP:
         _map(work, _slices(0, len(x), max(1, 2 ** 18 // len(self.y_data))))
         return {"x": x, "m(x)": out}
 
+    def leave_one_out(self):
+        """
+        What the GP predicts for every observation from the others, with the hyperparameters in force: a dict with "x",
+        "m(x)" and "v(x)", shape (V), the variance that of an observation.
+
+        No new GPs are needed. With the posterior variance u_i of f at a data point and its noise s_i, the diagonal of
+        (K + V)^-1 is q_i = 1 / s_i - u_i / s_i^2, and the prediction without y_i is y_i - r_i / q_i with the variance 1 / q_i, where
+        r_i = (y_i - m(x_i)) / s_i.
+        """
+        mean, variance, rest = self._at_data()
+        noise = self.noise_variances if self.noise_known else np.full(len(self.y_data), self.hyperparameters[-1])
+        q = np.maximum(1. - variance / noise, 1e-12) / noise
+        return {"x": self.x_data, "m(x)": self.y_data - (self.y_data - mean) / noise / q, "v(x)": 1. / q + rest}
+
+    def _at_data(self):
+        """Mean and variance of the posterior at the data points, and the variance that only new points have."""
+        return *self._predict(self.x_data), 0.
+
     def _precision_factor(self, neighbors):
         """Sparse W with W^T W close to (K + V)^-1: a row per point i, b_i in the notation of the module."""
         near = self._find_neighbors(self.hyperparameters, len(self.y_data), neighbors)

@@ -8,7 +8,7 @@ gp.train()
 gp.posterior_mean(x_pred)["m(x)"]
 ```
 
-`choose_gp` first applies the rules of this table. Where two models are left, it trains both on at most 1 000 of the points, lets them predict 250 others, and takes the one with the higher predictive density: the errors count, and so does whether the error bars are honest. A difference within its statistical error is ignored. `choose_model` does the same and tells why:
+`choose_gp` first applies the rules of this table. Where several models are left, it trains them on 300 of the points, lets them predict each point from all the others (`leave_one_out`), and takes the one with the highest predictive density; from 900 points on, those that are not far behind are compared again on half of the points, at most 1 250. Not only the errors matter: the error bars have to be honest, too. A difference within its statistical error is ignored. `choose_model` does the same and tells why:
 
 ```python
 from fvgp import choose_model

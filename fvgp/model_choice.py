@@ -6,15 +6,17 @@ No model wins everywhere, so there are several, and :py:func:`choose_model` pick
    of points, dimensions and outputs, the memory of the computer and of its GPU. These limits are about time and
    memory, which are known in advance (docs/source/api/choosing.md).
 2. **A comparison on the data**, if several candidates are left. How smooth a function is cannot be read off n and D.
-   Every candidate is trained on a part of the data and predicts the rest. Its score is the mean log predictive density
+   Every candidate is trained on a part of the data, and predicts each of these points from all the others, for which the
+   GPs have a formula (``leave_one_out``). Its score is the mean log predictive density
 
-       mean_i log N(y_i; m(x_i), v(x_i)),
+       mean_i log N(y_i; m_i, v_i),     m_i, v_i predicted without y_i,
 
    which rewards small errors and honest variances alike (Gneiting and Raftery 2007, "Strictly proper scoring rules,
    prediction, and estimation"), and compares models with different kernels, where the marginal likelihood of
    approximations would not. All candidates predict the same points, so the difference of two models has the standard
    error std_i(difference_i) / sqrt(number of points): it is ignored unless it is larger. In a tie the model that
-   comes first in the list wins.
+   comes first in the list wins. The comparison starts with 300 points; with many data the models that are not far behind
+   go on to more points (dev/training_speed_2.md).
 
 ``register_model`` adds a model to the list; nothing else has to change, in gpCAM neither if the class is known there.
 dev/model_choice.md has the measurements.
@@ -45,9 +47,10 @@ HOST_MEMORY = 3 * 8             # and on the computer, if K is asked for or the 
 ADDITIVE_MAX_POINTS = 2500      # beyond, the additive kernel can take minutes to train: InducingGP takes over
 GRID_MIN_POINTS = 300000        # in 2-D, from here on GridGP trains faster than VecchiaGP, with equal errors
 COMPARE_MIN_POINTS = 30         # with fewer points a comparison says little: the first candidate is taken
-COMPARE_POINTS = 1250           # the comparison uses at most this many points
-FOLDS = 5                       # each fifth is predicted from the others, up to FOLDS_MAX_POINTS points
-FOLDS_MAX_POINTS = 300          # above, one fifth is enough
+COMPARE_POINTS = 300            # the comparison uses at most this many points at first,
+COMPARE_MAX_POINTS = 1250       # and then half of the data up to so many, if that is at least 1.5 times as much
+BEHIND = 0.15                   # a model that is worse by this much on COMPARE_POINTS is not tried on more
+FOLDS = 5                       # models that cannot leave out one point at a time predict each fifth from the others
 
 
 def _free_gpu_memory():
@@ -137,11 +140,11 @@ class Model:
         """The GP. ``trained``, from a :py:class:`Choice`, lets its first ``train()`` go on from where the comparison
         ended, which takes a few steps instead of a new search."""
         kwargs = {**self.kwargs, **kwargs}
-        if trained is None or not hasattr(self.cls, "_resume") or "init_hyperparameters" in kwargs:
-            return self.cls(x_data, y_data, noise_variances=noise_variances, **kwargs)
-        gp = self.cls(x_data, y_data, noise_variances=noise_variances, init_hyperparameters=trained.hyperparameters,
-                      **kwargs)
-        gp._resume(trained)
+        go_on = trained is not None and hasattr(self.cls, "_resume") and "init_hyperparameters" not in kwargs
+        if go_on: kwargs["init_hyperparameters"] = trained.hyperparameters
+        gp = self.cls(x_data, y_data, noise_variances=noise_variances, **kwargs)
+        if isinstance(gp, GP): gp.weak_prior = True
+        if go_on: gp._resume(trained)
         return gp
 
 
@@ -212,30 +215,45 @@ def candidates(x_data, y_data, classes=None):
     return [m for m in found if m.alone][:1] or found or [MODELS["gp"]]
 
 
-def _splits(n, rng):
-    """Pairs (points to train on, points to predict), of at most COMPARE_POINTS points."""
-    points = rng.permutation(n)[:COMPARE_POINTS]
+def _splits(points):
+    """Pairs (points to train on, points to predict): every fifth is predicted from the others."""
     parts = np.array_split(points, FOLDS)
-    for k in range(FOLDS if len(points) <= FOLDS_MAX_POINTS else 1):
-        yield np.concatenate(parts[:k] + parts[k + 1:]), parts[k]
+    for k in range(FOLDS): yield np.concatenate(parts[:k] + parts[k + 1:]), parts[k]
 
 
-def _log_density(model, x, y, noise_variances, splits):
-    """log N(y_i; m(x_i), v(x_i)) at every point that ``splits`` leaves out, and where the last training ended. The parts
-    share most of their points, so each training goes on from the one before."""
-    found, trained = [], None
-    for train, test in splits:
-        gp = model.build(x[train], y[train], None if noise_variances is None else noise_variances[train], trained)
+def _log_density(model, x, y, noise_variances, points, trained=None):
+    """log N(y_i; m_i, v_i) of each of the ``points``, where m and v are predicted without y_i, and where the training
+    ended. ``trained``: where it ended on fewer points."""
+    def build(rows):
+        gp = model.build(x[rows], y[rows], None if noise_variances is None else noise_variances[rows], trained)
         gp.train()
+        return gp
+
+    if hasattr(model.cls, "leave_one_out"):
+        gp = build(points)
+        left_out, target = gp.leave_one_out(), y[points]
+        mean, v = left_out["m(x)"], left_out["v(x)"]
         trained = getattr(gp, "_trained", None)
-        mean = np.reshape(gp.posterior_mean(x[test])["m(x)"], -1)
-        known = noise_variances is not None
-        v = np.reshape(gp.posterior_covariance(x[test], variance_only=True, add_noise=not known)["v(x)"], -1)
-        if known: v = v + noise_variances[test]
-        found.append(-0.5 * (np.log(2.0 * np.pi * v) + (y[test] - mean) ** 2 / v))
-    found = np.concatenate(found)
+    else:
+        predictions, trained = [], None
+        for train, test in _splits(points):
+            gp, known = build(train), noise_variances is not None
+            v = np.reshape(gp.posterior_covariance(x[test], variance_only=True, add_noise=not known)["v(x)"], -1)
+            predictions.append((np.reshape(gp.posterior_mean(x[test])["m(x)"], -1),
+                                v + noise_variances[test] if known else v))
+        (mean, v), target = map(np.concatenate, zip(*predictions)), y[points]
+    found = -0.5 * (np.log(2.0 * np.pi * v) + (target - mean) ** 2 / v)
     if not np.all(np.isfinite(found)): raise ArithmeticError("a prediction is not finite")
     return found, trained
+
+
+def _behind(densities, name):
+    """Whether this model is worse than another one beyond doubt: by three standard errors, and by a lot, because
+    with more data the order can change."""
+    for other in densities.values():
+        difference = other - densities[name]
+        if np.mean(difference) > max(BEHIND, 3.0 * np.std(difference) / np.sqrt(len(difference))): return True
+    return False
 
 
 def choose_model(x_data, y_data, noise_variances=None, classes=None, seed=0):
@@ -265,18 +283,26 @@ def choose_model(x_data, y_data, noise_variances=None, classes=None, seed=0):
         return Choice(first, f"{first.name}: {n} points are too few for a comparison")
 
     y = np.reshape(np.asarray(y_data, dtype=float), -1)
-    splits = list(_splits(n, np.random.default_rng(seed)))
+    # in their own order if all are used, so that the training of the best one is that of the GP itself
+    points = np.arange(n) if n <= COMPARE_POINTS else np.random.default_rng(seed).permutation(n)
     densities, scores, trained = {}, {}, {}
-    for model in suitable:
-        try:
-            with warnings.catch_warnings():             # about the part of the data, not about what the user built
-                warnings.simplefilter("ignore")
-                found, trained[model.name] = _log_density(model, x_data, y, noise_variances, splits)
-            densities[model.name] = found
-            scores[model.name] = float(np.mean(densities[model.name]))
-        except Exception as error:                      # one model that fails must not stop the others
-            logger.debug("model choice: {} failed: {!r}", model.name, error)
-            scores[model.name] = -np.inf
+    left = suitable
+    for size in (min(n, COMPARE_POINTS), min(n // 2, COMPARE_MAX_POINTS)):
+        if densities:                                   # more points only for more data, and for those that can still win
+            left = [model for model in left if model.name in densities and not _behind(densities, model.name)]
+            if size < 1.5 * COMPARE_POINTS or len(left) < 2: break
+            densities = {}
+        for model in left:
+            try:
+                with warnings.catch_warnings():         # about the part of the data, not about what the user built
+                    warnings.simplefilter("ignore")
+                    found, trained[model.name] = _log_density(model, x_data, y, noise_variances, points[:size],
+                                                              trained.get(model.name))
+                densities[model.name] = found
+                scores[model.name] = float(np.mean(found))
+            except Exception as error:                  # one model that fails must not stop the others
+                logger.debug("model choice: {} failed: {!r}", model.name, error)
+                scores[model.name] = -np.inf
     best = max(scores, key=scores.get)
     if best not in densities: return Choice(first, f"{first.name}: no candidate could be compared", scores)
     for name in densities:                              # the first in the list that is as good as the best
